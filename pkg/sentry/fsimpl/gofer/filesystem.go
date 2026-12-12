@@ -386,6 +386,17 @@ func (fs *filesystem) walkParentDirLocked(ctx context.Context, vfsRP *vfs.Resolv
 //
 // Preconditions: fs.renameMu must be locked.
 func (fs *filesystem) resolveLocked(ctx context.Context, vfsRP *vfs.ResolvingPath, ds **[]*dentry) (*dentry, error) {
+	return fs.resolveOrStatLeafLocked(ctx, vfsRP, ds, nil /* leafStat */)
+}
+
+// resolveOrStatLeafLocked is equivalent to resolveLocked, except that if
+// leafStat is not nil and the final path component is not cached, it may stat
+// the file on the remote filesystem into *leafStat without creating a dentry
+// for it, in which case it returns (nil, nil). It returns ENOENT without
+// caching a negative dentry if that file does not exist.
+//
+// Preconditions: fs.renameMu must be locked.
+func (fs *filesystem) resolveOrStatLeafLocked(ctx context.Context, vfsRP *vfs.ResolvingPath, ds **[]*dentry, leafStat *linux.Statx) (*dentry, error) {
 	rp := resolvingPathFull(vfsRP)
 	d := rp.Start().Impl().(*dentry)
 	if err := fs.revalidatePath(ctx, rp, d, ds); err != nil {
@@ -393,6 +404,12 @@ func (fs *filesystem) resolveLocked(ctx context.Context, vfsRP *vfs.ResolvingPat
 	}
 	for !rp.done() {
 		d.opMu.RLock()
+		if leafStat != nil && rp.Final() {
+			if ok, err := fs.statUncachedLeafLocked(rp, d, leafStat); ok {
+				d.opMu.RUnlock()
+				return nil, err
+			}
+		}
 		next, followedSymlink, err := fs.stepLocked(ctx, rp, d, true /* mayFollowSymlinks */, ds)
 		d.opMu.RUnlock()
 		if err != nil {
@@ -409,6 +426,46 @@ func (fs *filesystem) resolveLocked(ctx context.Context, vfsRP *vfs.ResolvingPat
 		return nil, linuxerr.ENOTDIR
 	}
 	return d, nil
+}
+
+// statUncachedLeafLocked implements the fast path of resolveOrStatLeafLocked
+// for the final path component rp.Component() in directory parent. If it
+// returns ok == false, the caller must resolve the component normally.
+//
+// Under InteropModeShared, every walk to a cached dentry already stats its
+// remote file to revalidate it, so a dentry created only to be stat'ed never
+// saves a remote operation later. With directfs, skipping it saves opening a
+// host FD (and closing it on eviction) and keeps such dentries from evicting
+// useful ones from the dentry cache.
+//
+// Preconditions:
+//   - fs.renameMu must be locked.
+//   - parent.opMu must be locked for reading.
+//   - rp.Final().
+//
+// +checklocksread:parent.opMu
+func (fs *filesystem) statUncachedLeafLocked(rp resolvingPath, parent *dentry, stat *linux.Statx) (ok bool, err error) {
+	if fs.opts.interop != InteropModeShared || rp.MustBeDir() || !parent.isDir() {
+		return false, nil
+	}
+	dirInode, isDirectfs := parent.inode.impl.(*directfsInode)
+	if !isDirectfs {
+		return false, nil
+	}
+	name := rp.Component()
+	if name == "." || name == ".." {
+		return false, nil
+	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return false, nil
+	}
+	if child, err := parent.getCachedChildLocked(name); child != nil || err != nil {
+		return false, nil
+	}
+	// An uncached child cannot be a mount point or a mount root, since those
+	// hold references on their dentries; so rp.CheckMount() and
+	// rp.AddMountRootAttr() have nothing to do for it.
+	return dirInode.statHostChild(name, rp.ShouldFollowSymlink(), stat)
 }
 
 // doCreateAt checks that creating a file at rp is permitted, then invokes
@@ -772,14 +829,18 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
-	d, err := fs.resolveLocked(ctx, rp, &ds)
+	var stat linux.Statx
+	d, err := fs.resolveOrStatLeafLocked(ctx, rp, &ds, &stat)
 	if err != nil {
 		return err
 	}
-	if err := d.checkPermissions(creds, ats); err != nil {
+	if d != nil {
+		d.statTo(&stat)
+	}
+	if err := vfs.GenericCheckPermissions(creds, ats, linux.FileMode(stat.Mode), nil, auth.KUID(stat.UID), auth.KGID(stat.GID)); err != nil {
 		return err
 	}
-	return vfs.CheckMountAccess(rp, ats, linux.FileMode(d.inode.mode.Load()))
+	return vfs.CheckMountAccess(rp, ats, linux.FileMode(stat.Mode))
 }
 
 // GetDentryAt implements vfs.FilesystemImpl.GetDentryAt.
@@ -1798,14 +1859,18 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
-	d, err := fs.resolveLocked(ctx, rp, &ds)
+	var stat linux.Statx
+	d, err := fs.resolveOrStatLeafLocked(ctx, rp, &ds, &stat)
 	if err != nil {
 		return linux.Statx{}, err
+	}
+	if d == nil {
+		// The uncached final path component was stat'ed directly.
+		return stat, nil
 	}
 	// Since walking updates metadata for all traversed dentries under
 	// InteropModeShared, including the returned one, we can return cached
 	// metadata here regardless of fs.opts.interop.
-	var stat linux.Statx
 	d.statTo(&stat)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
 	return stat, nil
