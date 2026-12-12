@@ -456,6 +456,10 @@ type Config struct {
 	// SystrapDisableSyscallPatching disables syscall patching in Systrap.
 	SystrapDisableSyscallPatching bool `flag:"systrap-disable-syscall-patching"`
 
+	// SystrapSyscallPatchThreshold is the number of times a syscall site must
+	// trap in an address space before Systrap patches it.
+	SystrapSyscallPatchThreshold uint `flag:"systrap-syscall-patch-threshold"`
+
 	// SystrapDisableFastPath disables the Systrap fast path entirely.
 	SystrapDisableFastPath bool `flag:"systrap-disable-fast-path"`
 

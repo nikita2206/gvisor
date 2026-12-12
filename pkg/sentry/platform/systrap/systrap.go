@@ -289,6 +289,9 @@ func New(opts platform.Options) (*Systrap, error) {
 	if !disableSyscallPatching {
 		disableSyscallPatching = opts.DisableSyscallPatching
 	}
+	if opts.SyscallPatchThreshold != 0 {
+		usertrap.SetPatchThreshold(opts.SyscallPatchThreshold)
+	}
 
 	if maxSysmsgThreads == 0 {
 		// CPUID information has been initialized at this point.
