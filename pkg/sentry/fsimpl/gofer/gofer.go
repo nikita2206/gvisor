@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -97,6 +98,10 @@ const (
 
 	// Directfs options.
 	moptDirectfs = "directfs"
+
+	// moptRevalidateTTL is a Go duration (e.g. "100ms"). It only applies to
+	// cache=remote_revalidating; see filesystemOptions.revalidateTTL.
+	moptRevalidateTTL = "revalidate_ttl"
 )
 
 // Valid values for the "char_device_policy" mount option.
@@ -392,6 +397,15 @@ type filesystemOptions struct {
 
 	// directfs holds options for directfs mode.
 	directfs directfsOpts
+
+	// revalidateTTL is the duration (in nanoseconds) for which dentries,
+	// cached metadata and negative lookups confirmed with the remote
+	// filesystem are trusted without another round trip to it. It is only
+	// non-zero if interop == InteropModeShared. 0 means every path walk
+	// revalidates every cached path component, as InteropModeShared does
+	// without a TTL. See revalidate.go for the exact semantics. It is not saved
+	// (restored filesystems revalidate on every walk).
+	revalidateTTL int64 `state:"nosave"`
 }
 
 // charDevicePolicy tells how opens of character device files are handled.
@@ -567,6 +581,17 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			ctx.Warningf("gofer.FilesystemType.GetFilesystem: invalid cache policy: %s=%s", moptCache, cache)
 			return nil, nil, linuxerr.EINVAL
 		}
+	}
+
+	// Parse the revalidation TTL.
+	if ttlStr, ok := mopts[moptRevalidateTTL]; ok {
+		delete(mopts, moptRevalidateTTL)
+		ttl, err := time.ParseDuration(ttlStr)
+		if err != nil || ttl < 0 || fsopts.interop != InteropModeShared {
+			ctx.Warningf("gofer.FilesystemType.GetFilesystem: invalid %s=%s (requires %s=%s and a non-negative duration)", moptRevalidateTTL, ttlStr, moptCache, cacheRemoteRevalidating)
+			return nil, nil, linuxerr.EINVAL
+		}
+		fsopts.revalidateTTL = int64(ttl)
 	}
 
 	// Parse the dentry cache size.
@@ -980,6 +1005,12 @@ type inode struct {
 	// mask, so we cache that information here to avoid exposing a zero btime.
 	btimeValid atomicbitops.Bool
 
+	// attrTime is the monotonicNow() time at which the cached metadata above
+	// was last refreshed from the remote filesystem by revalidation, or 0 if
+	// it may be out of date because the sentry changed the file since. Only
+	// used if fs.opts.revalidateTTL != 0.
+	attrTime atomicbitops.Int64 `state:"nosave"`
+
 	// File size, which differs from other metadata in two ways:
 	//
 	//	- We make a best-effort attempt to keep it up to date even if
@@ -1271,8 +1302,9 @@ type dentry struct {
 	//	- Mappings of child filenames to dentries representing those children.
 	//
 	//	- Mappings of child filenames that are known not to exist to nil
-	//		dentries (only if InteropModeShared is not in effect and the directory
-	//		is not synthetic).
+	//		dentries (only if the directory is not synthetic, and either
+	//		InteropModeShared is not in effect or fs.opts.revalidateTTL != 0, in
+	//		which case they expire as described for negativeEpoch).
 	//
 	// +checklocks:childrenMu
 	children map[string]*dentry
@@ -1312,6 +1344,20 @@ type dentry struct {
 	// container startup. This is used during restore, in case these mount points
 	// need to be recreated.
 	forMountpoint bool
+
+	// validatedAt is the monotonicNow() time at which the binding of this
+	// dentry's name (in its parent) to its inode was last confirmed with the
+	// remote filesystem, or 0 if never. Only used if
+	// fs.opts.revalidateTTL != 0.
+	validatedAt atomicbitops.Int64 `state:"nosave"`
+
+	// If this dentry represents a directory and fs.opts.revalidateTTL != 0,
+	// negativeEpoch is the monotonicNow() time at which the oldest negative
+	// child cached in children was looked up. All negative children are
+	// dropped once it is revalidateTTL old.
+	//
+	// +checklocks:childrenMu
+	negativeEpoch int64 `state:"nosave"`
 }
 
 // +stateify savable
@@ -1675,6 +1721,9 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 			}
 		}
 		if d.inode.fs.opts.interop == InteropModeShared {
+			// The metadata cached in d is now out of date; make sure the next
+			// walk refreshes it even if revalidateTTL has not expired.
+			d.inode.attrsChanged()
 			// There's no point to updating d's metadata in this case since
 			// it'll be overwritten by revalidation before the next time it's
 			// used anyway. (InteropModeShared inhibits client caching of
@@ -1731,6 +1780,8 @@ func (d *dentry) doAllocate(ctx context.Context, offset, length uint64, allocate
 	d.inode.updateSizeLocked(size)
 	if d.inode.cachedMetadataAuthoritative() {
 		d.touchCMtimeLocked()
+	} else {
+		d.inode.attrsChanged()
 	}
 	return nil
 }

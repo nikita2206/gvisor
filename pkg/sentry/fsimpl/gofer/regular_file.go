@@ -208,6 +208,10 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 	d.inode.metadataMu.Lock()
 	defer d.inode.metadataMu.Unlock()
+	// The write changes the remote file's size and timestamps; with a
+	// revalidation TTL, make sure the next walk refreshes them. (This runs
+	// before metadataMu is unlocked, so it serializes with revalidation.)
+	defer d.inode.attrsChanged()
 
 	// If the fd was opened with O_APPEND, make sure the file size is updated.
 	// There is a possible race here if size is modified externally after

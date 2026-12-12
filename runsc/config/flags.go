@@ -149,6 +149,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: FS related.
 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")
 	flagSet.Var(fileAccessTypePtr(FileAccessShared), "file-access-mounts", "specifies which filesystem validation to use for volumes other than the root mount: shared (default), exclusive.")
+	flagSet.Duration("file-access-mounts-ttl", 0, "with --file-access-mounts=shared, trust cached file attributes, directory entries and negative lookups of volumes for this long (NFS-style attribute cache) instead of revalidating them with the host on every path walk. Opens still revalidate the opened file. Changes made outside the sandbox become visible within this duration. 0 (default) revalidates on every path walk.")
 	flagSet.Bool("overlay", false, "DEPRECATED: use --overlay2=all:memory to achieve the same effect")
 	flagSet.Var(defaultOverlay2(), flagOverlay2, "wrap mounts with overlayfs. Format is\n"+
 		"* 'none' to turn overlay mode off\n"+

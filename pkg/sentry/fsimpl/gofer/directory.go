@@ -73,13 +73,21 @@ func (d *dentry) cacheNewChildLocked(child *dentry, name string) {
 //
 // +checklocks:d.childrenMu
 func (d *dentry) cacheNegativeLookupLocked(name string) {
-	// Don't cache negative lookups if InteropModeShared is in effect (since
-	// this makes remote lookup unavoidable), or if d.inode.isSynthetic() (in which
-	// case the only files in the directory are those for which a dentry exists
-	// in d.children). Instead, just delete any previously-cached dentry.
-	if d.inode.fs.opts.interop == InteropModeShared || d.inode.isSynthetic() {
+	// Don't cache negative lookups if InteropModeShared is in effect without a
+	// revalidation TTL (since this makes remote lookup unavoidable), or if
+	// d.inode.isSynthetic() (in which case the only files in the directory are
+	// those for which a dentry exists in d.children). Instead, just delete any
+	// previously-cached dentry.
+	if (d.inode.fs.opts.interop == InteropModeShared && d.inode.fs.opts.revalidateTTL == 0) || d.inode.isSynthetic() {
 		delete(d.children, name)
 		return
+	}
+	if d.inode.fs.opts.revalidateTTL != 0 {
+		// Negative children expire together, once the oldest is TTL old.
+		d.expireNegativeChildrenLocked()
+		if d.negativeChildren == 0 {
+			d.negativeEpoch = monotonicNow()
+		}
 	}
 	if d.children == nil {
 		d.children = make(map[string]*dentry)
@@ -312,6 +320,11 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 				NextOff: int64(len(dirents) + 1),
 			})
 		}
+	}
+	// Negative children (only cached under InteropModeShared if a revalidation
+	// TTL is set) may contradict the listing that was just read.
+	if !d.inode.cachedMetadataAuthoritative() && d.negativeChildren != 0 {
+		d.dropNegativeChildrenLocked()
 	}
 	// Cache dirents for future directoryFDs if permitted.
 	if d.inode.cachedMetadataAuthoritative() {

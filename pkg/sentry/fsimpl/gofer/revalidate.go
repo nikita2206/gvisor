@@ -15,10 +15,130 @@
 package gofer
 
 import (
+	"time"
+
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+// Revalidation TTL (filesystemOptions.revalidateTTL, mount option
+// revalidate_ttl) semantics under InteropModeShared:
+//
+//   - A path walk trusts a cached dentry without asking the remote filesystem
+//     if, less than TTL ago, its name was confirmed to refer to its inode
+//     (dentry.validatedAt) and its cached metadata was refreshed
+//     (inode.attrTime). This applies to every component walked by
+//     revalidatePath (so stat(2) and friends may return metadata up to TTL
+//     old), and to the starting dentry, whose metadata is only refreshed if
+//     inode.attrTime is TTL old.
+//   - Lookups that find no remote file are cached as negative dentries for at
+//     most TTL (dentry.negativeEpoch). Reading a directory's entries from the
+//     remote filesystem drops all of its negative dentries.
+//   - Operations that open or mutate the final path component (open, create,
+//     unlink, rename, link) use revalidateOne, which ignores the TTL for
+//     positive dentries (open is close-to-open consistent) and drops negative
+//     dentries before mutating operations.
+//   - When the sentry itself modifies a file (write, truncate, setstat,
+//     directory entry changes), inode.attrTime is reset, so the sentry's own
+//     changes are visible to the next walk immediately.
+//   - Directory listings and file data are never cached, exactly as without a
+//     TTL.
+//
+// Thus any external change to a path becomes visible to the sandbox within
+// TTL. A TTL of 0 disables all of the above.
+
+// monotonicBase anchors monotonicNow.
+var monotonicBase = time.Now()
+
+// monotonicNow returns a monotonic timestamp in nanoseconds for revalidation
+// TTL bookkeeping. It is always positive, so 0 can mean "never".
+func monotonicNow() int64 {
+	return int64(time.Since(monotonicBase)) + 1
+}
+
+// revalidationNow returns monotonicNow() if a revalidation TTL is configured
+// for fs, and 0 otherwise.
+func (fs *filesystem) revalidationNow() int64 {
+	if fs.opts.revalidateTTL == 0 {
+		return 0
+	}
+	return monotonicNow()
+}
+
+// attrsFresh returns true if i's cached metadata was refreshed from the remote
+// filesystem less than revalidateTTL before now.
+func (i *inode) attrsFresh(now int64) bool {
+	ttl := i.fs.opts.revalidateTTL
+	t := i.attrTime.Load()
+	return ttl != 0 && t != 0 && now-t < ttl
+}
+
+// validationFresh returns true if both d's name binding and its cached
+// metadata were confirmed with the remote filesystem less than revalidateTTL
+// before now, so d does not need to be revalidated.
+func (d *dentry) validationFresh(now int64) bool {
+	if !d.inode.attrsFresh(now) {
+		return false
+	}
+	t := d.validatedAt.Load()
+	return t != 0 && now-t < d.inode.fs.opts.revalidateTTL
+}
+
+// markValidated records that d's name binding and metadata were confirmed with
+// the remote filesystem at time now (as returned by revalidationNow(), taken
+// before the remote operation).
+func (d *dentry) markValidated(now int64) {
+	if now != 0 {
+		d.validatedAt.Store(now)
+		d.inode.attrTime.Store(now)
+	}
+}
+
+// attrsChanged must be called when the sentry modifies the remote file
+// represented by i in a way that changes its metadata, so that the next walk
+// refreshes i's cached metadata even if revalidateTTL has not expired.
+func (i *inode) attrsChanged() {
+	if i.fs.opts.revalidateTTL != 0 {
+		i.attrTime.Store(0)
+	}
+}
+
+// expireNegativeChildrenLocked drops all negative children of d if the oldest
+// of them is revalidateTTL old.
+//
+// +checklocks:d.childrenMu
+func (d *dentry) expireNegativeChildrenLocked() {
+	if d.negativeChildren == 0 {
+		return
+	}
+	if ttl := d.inode.fs.opts.revalidateTTL; ttl != 0 && monotonicNow()-d.negativeEpoch >= ttl {
+		d.dropNegativeChildrenLocked()
+	}
+}
+
+// dropNegativeChildrenLocked drops all negative children of d.
+//
+// +checklocks:d.childrenMu
+func (d *dentry) dropNegativeChildrenLocked() {
+	for name, child := range d.children {
+		if child == nil {
+			delete(d.children, name)
+		}
+	}
+	d.negativeChildren = 0
+}
+
+// dropNegativeChildLocked drops the negative child of d with the given name,
+// if any.
+//
+// +checklocks:d.childrenMu
+func (d *dentry) dropNegativeChildLocked(name string) {
+	if child, ok := d.children[name]; ok && child == nil {
+		delete(d.children, name)
+		d.negativeChildren--
+	}
+}
 
 type errPartialRevalidation struct{}
 
@@ -61,13 +181,16 @@ func (fs *filesystem) revalidatePath(ctx context.Context, rpOrig resolvingPath, 
 }
 
 // revalidateOne does the same as revalidatePath, but checks a single dentry.
+// It ignores the revalidation TTL for a positive dentry. A negative dentry
+// (only cached if the revalidation TTL is set) is dropped unless
+// trustNegative is true, in which case it remains subject to the TTL.
 //
 // Preconditions:
 //   - fs.renameMu must be locked.
 //   - parent must have up to date metadata.
 //
 // +checklocksread:fs.renameMu
-func (fs *filesystem) revalidateOne(ctx context.Context, vfsObj *vfs.VirtualFilesystem, parent *dentry, name string, ds **[]*dentry) error {
+func (fs *filesystem) revalidateOne(ctx context.Context, vfsObj *vfs.VirtualFilesystem, parent *dentry, name string, trustNegative bool, ds **[]*dentry) error {
 	// Skip revalidation for interop mode different than InteropModeShared or
 	// if the parent is synthetic (child must be synthetic too, but it cannot be
 	// replaced without first replacing the parent).
@@ -81,11 +204,20 @@ func (fs *filesystem) revalidateOne(ctx context.Context, vfsObj *vfs.VirtualFile
 	if !ok {
 		return nil
 	}
+	if child == nil {
+		if !trustNegative {
+			parent.opMu.RLock()
+			parent.childrenMu.Lock()
+			parent.dropNegativeChildLocked(name)
+			parent.childrenMu.Unlock()
+			parent.opMu.RUnlock()
+		}
+		return nil
+	}
 
 	state := makeRevalidateState(parent, false /* refreshStart */)
 	defer state.release()
-	// Note that child can not be nil, because we don't cache negative entries
-	// when InteropModeShared is in effect.
+	state.now = fs.revalidationNow()
 	state.add(child)
 	return state.doRevalidation(ctx, vfsObj, ds) // +checklocksforce: fs.renameMu is locked; parent belongs to fs.
 }
@@ -100,8 +232,10 @@ func (fs *filesystem) revalidateOne(ctx context.Context, vfsObj *vfs.VirtualFile
 //
 // +checklocksread:fs.renameMu
 func (fs *filesystem) revalidate(ctx context.Context, rp resolvingPath, start *dentry, ds **[]*dentry) error {
-	state := makeRevalidateState(start, true /* refreshStart */)
+	now := fs.revalidationNow()
+	state := makeRevalidateState(start, !start.inode.attrsFresh(now) /* refreshStart */)
 	defer state.release()
+	state.now = now
 
 done:
 	for cur := start; !rp.done(); {
@@ -116,7 +250,7 @@ done:
 
 				// Reset state to release any remaining locks and restart from where
 				// stepping stopped.
-				state.reset(cur /* start */, true /* refreshStart */)
+				state.reset(cur /* start */, !cur.inode.attrsFresh(now) /* refreshStart */)
 
 			case errRevalidationStepDone:
 				break done
@@ -148,7 +282,7 @@ done:
 // Preconditions:
 //   - fs.renameMu must be locked.
 //   - !rp.Done().
-//   - InteropModeShared is in effect (assumes no negative dentries).
+//   - InteropModeShared is in effect.
 func (fs *filesystem) revalidateStep(ctx context.Context, rp resolvingPath, d *dentry, state *revalidateState) (*dentry, error) {
 	switch name := rp.Component(); name {
 	case ".":
@@ -181,14 +315,20 @@ func (fs *filesystem) revalidateStep(ctx context.Context, rp resolvingPath, d *d
 		d.childrenMu.Lock()
 		child, ok := d.children[name]
 		d.childrenMu.Unlock()
-		if !ok {
-			// child is not cached, no need to validate any further.
+		if !ok || child == nil {
+			// child is not cached, or is a negative entry (only cached if the
+			// revalidation TTL is set, and expired by getCachedChildLocked), no need
+			// to validate any further.
 			return nil, errRevalidationStepDone{}
 		}
 
-		// Note that child can not be nil, because we don't cache negative entries
-		// when InteropModeShared is in effect.
-		state.add(child)
+		if len(state.dentries) == 0 && !state.refreshStart && child.validationFresh(state.now) {
+			// state.start and child were both validated less than the revalidation
+			// TTL ago: start revalidation at child instead.
+			state.start = child
+		} else {
+			state.add(child)
+		}
 
 		// Symlink must be resolved before continuing with revalidation.
 		if child.inode.isSymlink() {
@@ -290,12 +430,17 @@ func (d *dentry) disownAllChildrenForInvalidation(ctx context.Context, vfsObj *v
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
 	for name, child := range d.children {
-		children = append(children, child)
 		delete(d.children, name)
+		if child == nil {
+			// Negative entry.
+			continue
+		}
+		children = append(children, child)
 		if child.inode.isSynthetic() {
 			child.deleteSynthetic(d, ds)
 		}
 	}
+	d.negativeChildren = 0
 	return children
 }
 
@@ -318,6 +463,10 @@ type revalidateState struct {
 	// refreshStart indicates whether the attributes of the start dentry should
 	// be refreshed.
 	refreshStart bool
+
+	// now is the time at which revalidation started, as returned by
+	// filesystem.revalidationNow().
+	now int64
 
 	// names is just a slice of names which can be used while making LISAFS RPCs.
 	// This exists to avoid the cost of repeated string slice allocation to make

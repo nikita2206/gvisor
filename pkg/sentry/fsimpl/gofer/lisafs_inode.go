@@ -114,6 +114,7 @@ func (fs *filesystem) newLisafsDentryForBoundSocket(ctx context.Context, ino *li
 
 // newLisafsDentryImpl creates a lisafs dentry and takes ownership of ino.
 func (fs *filesystem) newLisafsDentryImpl(ctx context.Context, ino *lisafs.Inode, endpoint transport.BoundEndpoint) (*dentry, error) {
+	now := fs.revalidationNow()
 	if ino.Stat.Mask&linux.STATX_TYPE == 0 {
 		ctx.Warningf("can't create gofer.inode without file type")
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
@@ -221,16 +222,21 @@ func (fs *filesystem) newLisafsDentryImpl(ctx context.Context, ino *lisafs.Inode
 					inode.nlink = atomicbitops.FromUint32(1)
 				}
 			}
+			inode.attrTime = atomicbitops.FromInt64(now)
 			return inode
 		})
 	if cacheHit && !temp.d.inode.cachedMetadataAuthoritative() {
 		i := temp.d.inode.impl.(*lisafsInode)
 		i.metadataMu.Lock()
 		i.updateMetadataFromStatxLocked(&ino.Stat)
+		if now != 0 {
+			i.attrTime.Store(now)
+		}
 		i.metadataMu.Unlock()
 	}
 
 	temp.d.init()
+	temp.d.validatedAt = atomicbitops.FromInt64(now)
 	// Pin bound socket dentries so cache eviction does not drop inode.endpoint.
 	if hasEndpoint {
 		temp.d.hasEndpointRef = true
@@ -754,6 +760,9 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 			// First dentry is where the search is starting, just update attributes
 			// since it cannot be replaced.
 			start.updateMetadataFromStatxLocked(&stats[0]) // +checklocksforce: see above.
+			if state.now != 0 {
+				start.attrTime.Store(state.now)
+			}
 			stats = stats[1:]
 		}
 	}
@@ -782,6 +791,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 
 		// The file at this path hasn't changed. Just update cached metadata.
 		d.inode.impl.(*lisafsInode).updateMetadataFromStatxLocked(&stats[i]) // +checklocksforce: see above.
+		d.markValidated(state.now)
 		d.inode.metadataMu.Unlock()
 		lastUnlockedDentry = i
 	}
