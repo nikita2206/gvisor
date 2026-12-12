@@ -122,6 +122,8 @@ type directfsInode struct {
 //
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
+	// Sample the time before stat-ing so that TTL bookkeeping is conservative.
+	now := fs.revalidationNow()
 	var stat unix.Statx_t
 	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
@@ -212,10 +214,12 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 					inode.nlink = atomicbitops.FromUint32(1)
 				}
 			}
+			inode.attrTime = atomicbitops.FromInt64(now)
 			return inode
 		})
 
 	temp.d.init()
+	temp.d.validatedAt = atomicbitops.FromInt64(now)
 	// If this dentry adopted a cached inode that already carries a bound-socket
 	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
 	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
@@ -969,7 +973,11 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 	// helps with readability and makes code less error prone.
 	start := state.start.inode.impl.(*directfsInode)
 	if state.refreshStart {
-		start.updateMetadata(ctx)
+		start.metadataMu.Lock()
+		if err := start.inode.updateMetadataLocked(ctx, noHandle); err == nil && state.now != 0 {
+			start.attrTime.Store(state.now)
+		}
+		start.metadataMu.Unlock()
 	}
 
 	parent := start
@@ -1002,6 +1010,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 
 		// The file at this path hasn't changed. Just update cached metadata.
 		d.inode.impl.(*directfsInode).updateMetadataFromStatxLocked(&stat) // +checklocksforce: i.metadataMu is locked above.
+		d.markValidated(state.now)
 		d.inode.metadataMu.Unlock()
 
 		// Advance parent.

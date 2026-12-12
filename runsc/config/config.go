@@ -96,6 +96,12 @@ type Config struct {
 	// FileAccessMounts indicates how non-root volumes are accessed.
 	FileAccessMounts FileAccessType `flag:"file-access-mounts"`
 
+	// FileAccessMountsTTL is how long volumes accessed with
+	// FileAccessMounts=shared trust cached dentries, metadata and negative
+	// lookups before revalidating them with the host. External changes become
+	// visible within this duration. 0 revalidates on every path walk.
+	FileAccessMountsTTL time.Duration `flag:"file-access-mounts-ttl"`
+
 	// Overlay is whether to wrap all mounts in an overlay. The upper tmpfs layer
 	// will be backed by application memory.
 	Overlay bool `flag:"overlay"`
@@ -570,6 +576,9 @@ func (c *Config) Validate() error {
 	}
 	if overlay2 := c.GetOverlay2(); c.FileAccess == FileAccessShared && overlay2.Enabled() {
 		return fmt.Errorf("overlay flag is incompatible with shared file access for rootfs")
+	}
+	if c.FileAccessMountsTTL < 0 {
+		return fmt.Errorf("file-access-mounts-ttl must be >= 0, got: %v", c.FileAccessMountsTTL)
 	}
 	if c.NumNetworkChannels <= 0 {
 		return fmt.Errorf("num_network_channels must be > 0, got: %d", c.NumNetworkChannels)

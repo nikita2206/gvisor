@@ -19,6 +19,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -331,6 +332,7 @@ func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
 	}
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
+	d.expireNegativeChildrenLocked()
 	if child, ok := d.children[name]; ok || d.inode.isSynthetic() {
 		if child == nil {
 			return nil, linuxerr.ENOENT
@@ -440,7 +442,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 	if parent.isDeleted() {
 		return linuxerr.ENOENT
 	}
-	if err := fs.revalidateOne(ctx, rp.VirtualFilesystem(), parent, name, &ds); err != nil {
+	if err := fs.revalidateOne(ctx, rp.VirtualFilesystem(), parent, name, false /* trustNegative */, &ds); err != nil {
 		return err
 	}
 
@@ -539,6 +541,8 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 		}
 		parent.clearDirentsLocked()
 		parent.touchCMtime()
+	} else {
+		parent.inode.attrsChanged()
 	}
 	parent.childrenMu.Unlock()
 	ev := linux.IN_CREATE
@@ -591,7 +595,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	}
 
 	vfsObj := rp.VirtualFilesystem()
-	if err := fs.revalidateOne(ctx, vfsObj, parent, rp.Component(), &ds); err != nil {
+	if err := fs.revalidateOne(ctx, vfsObj, parent, rp.Component(), false /* trustNegative */, &ds); err != nil {
 		return err
 	}
 
@@ -731,6 +735,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd) // +checklocksforce: see above.
 		child.setDeleted()
 		child.decLinks()
+		child.inode.attrsChanged()
 		// If an extra reference is held on child as described by the comment
 		// for dentry.refs, drop that reference now. We can't race with another
 		// fs.unlinkAt() or invalidation since parent.opMu has been locked for
@@ -763,6 +768,8 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		if dir {
 			parent.decLinks()
 		}
+	} else {
+		parent.inode.attrsChanged()
 	}
 	return nil
 }
@@ -852,6 +859,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	if err == nil {
 		// Success!
 		vd.Dentry().Impl().(*dentry).incLinks()
+		vd.Dentry().Impl().(*dentry).inode.attrsChanged()
 	}
 
 	return err
@@ -1015,7 +1023,9 @@ afterTrailingSymlink:
 	if mayCreate && rp.MustBeDir() {
 		return nil, linuxerr.EISDIR
 	}
-	if err := fs.revalidateOne(ctx, rp.VirtualFilesystem(), parent, rp.Component(), &ds); err != nil {
+	// Opening an existing file always revalidates it (ignoring the revalidation
+	// TTL); a cached negative dentry is only trusted when not creating.
+	if err := fs.revalidateOne(ctx, rp.VirtualFilesystem(), parent, rp.Component(), !mayCreate /* trustNegative */, &ds); err != nil {
 		return nil, err
 	}
 	// Determine whether or not we need to create a file.
@@ -1060,6 +1070,11 @@ afterTrailingSymlink:
 			parent.opMu.Unlock()
 			return nil, linuxerr.EEXIST
 		}
+		// Drop the negative dentry that the lookup above may have cached (if a
+		// revalidation TTL is set), since the file is now known to exist.
+		parent.childrenMu.Lock()
+		parent.dropNegativeChildLocked(rp.Component())
+		parent.childrenMu.Unlock()
 
 		// Step to the file again. Since we still hold opMu for
 		// writing, there can't be a race here.
@@ -1263,6 +1278,8 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 
 		if d.inode.cachedMetadataAuthoritative() {
 			d.touchCMtimeLocked()
+		} else {
+			d.inode.attrsChanged()
 		}
 	}
 	return vfd, err
@@ -1410,6 +1427,8 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 	if d.inode.cachedMetadataAuthoritative() {
 		d.touchCMtime()
 		d.clearDirentsLocked()
+	} else {
+		d.inode.attrsChanged()
 	}
 	d.childrenMu.Unlock()
 
@@ -1517,10 +1536,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	vfsObj := rp.VirtualFilesystem()
-	if err := fs.revalidateOne(ctx, vfsObj, newParent, newName, &ds); err != nil {
+	if err := fs.revalidateOne(ctx, vfsObj, newParent, newName, false /* trustNegative */, &ds); err != nil {
 		return err
 	}
-	if err := fs.revalidateOne(ctx, vfsObj, oldParent, oldName, &ds); err != nil {
+	if err := fs.revalidateOne(ctx, vfsObj, oldParent, oldName, false /* trustNegative */, &ds); err != nil {
 		return err
 	}
 
@@ -1669,6 +1688,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 
 		// Update metadata.
+		renamed.inode.attrsChanged()
+		replaced.inode.attrsChanged()
+		oldParent.inode.attrsChanged()
+		newParent.inode.attrsChanged()
 		if renamed.inode.cachedMetadataAuthoritative() {
 			renamed.touchCtime()
 		}
@@ -1740,6 +1763,12 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
 
 	// Update metadata.
+	renamed.inode.attrsChanged()
+	if replaced != nil {
+		replaced.inode.attrsChanged()
+	}
+	oldParent.inode.attrsChanged()
+	newParent.inode.attrsChanged()
 	if renamed.inode.cachedMetadataAuthoritative() {
 		renamed.touchCtime()
 	}
@@ -2036,6 +2065,9 @@ func (fs *filesystem) MountOptions() string {
 	}
 	if fs.opts.directfs.enabled {
 		optsKV = append(optsKV, mopt{moptDirectfs, nil})
+	}
+	if fs.opts.revalidateTTL != 0 {
+		optsKV = append(optsKV, mopt{moptRevalidateTTL, time.Duration(fs.opts.revalidateTTL)})
 	}
 
 	opts := make([]string, 0, len(optsKV))
