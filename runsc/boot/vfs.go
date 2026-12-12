@@ -1122,7 +1122,11 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if err != nil {
 			return "", nil, err
 		}
-		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.hint != nil && m.hint.SuppressDirectFS)...)
+		fa := getMountAccessType(conf, m.hint)
+		data = append(data, goferMountData(m.goferFD.Release(), fa, conf, m.hint != nil && m.hint.SuppressDirectFS)...)
+		if fa == config.FileAccessShared && conf.FileAccessMountsTTL > 0 {
+			data = append(data, "revalidate_ttl="+conf.FileAccessMountsTTL.String())
+		}
 		internalData = gofer.InternalFilesystemOptions{
 			UniqueID: checkpoint.ResourceID{
 				ContainerName: containerName,

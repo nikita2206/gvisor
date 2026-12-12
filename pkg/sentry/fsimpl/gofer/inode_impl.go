@@ -652,6 +652,10 @@ func (r *revalidateState) doRevalidation(ctx context.Context, vfsObj *vfs.Virtua
 	if r.start.inode.isSynthetic() {
 		return nil
 	}
+	// Nothing to do if every dentry was still fresh (see revalidateStep).
+	if !r.refreshStart && len(r.dentries) == 0 {
+		return nil
+	}
 	switch r.start.inode.impl.(type) {
 	case *lisafsInode:
 		return doRevalidationLisafs(ctx, vfsObj, r, ds)

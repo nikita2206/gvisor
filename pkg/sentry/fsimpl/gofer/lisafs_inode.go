@@ -104,6 +104,7 @@ type lisafsInode struct {
 //
 // newLisafsDentry takes ownership of ino.
 func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*dentry, error) {
+	now := fs.revalidationNow()
 	if ino.Stat.Mask&linux.STATX_TYPE == 0 {
 		ctx.Warningf("can't create gofer.inode without file type")
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
@@ -192,10 +193,12 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 					inode.nlink = atomicbitops.FromUint32(1)
 				}
 			}
+			inode.attrTime = atomicbitops.FromInt64(now)
 			return inode
 		})
 
 	temp.d.init()
+	temp.d.validatedAt = atomicbitops.FromInt64(now)
 	// If this dentry adopted a cached inode that already carries a bound-socket
 	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
 	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
@@ -720,6 +723,9 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 			// First dentry is where the search is starting, just update attributes
 			// since it cannot be replaced.
 			start.updateMetadataFromStatxLocked(&stats[0]) // +checklocksforce: see above.
+			if state.now != 0 {
+				start.attrTime.Store(state.now)
+			}
 			stats = stats[1:]
 		}
 	}
@@ -747,6 +753,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 
 		// The file at this path hasn't changed. Just update cached metadata.
 		d.inode.impl.(*lisafsInode).updateMetadataFromStatxLocked(&stats[i]) // +checklocksforce: see above.
+		d.markValidated(state.now)
 		d.inode.metadataMu.Unlock()
 		lastUnlockedDentry = i
 	}

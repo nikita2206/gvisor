@@ -122,6 +122,8 @@ type directfsInode struct {
 //
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
+	// Sample the time before stat-ing so that TTL bookkeeping is conservative.
+	now := fs.revalidationNow()
 	var stat unix.Statx_t
 	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
@@ -164,10 +166,58 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 			}
 			temp.i.inode.initMetadataFromHostStatx(&stat, isDir)
 			temp.i.inode.init(&temp.i)
+<<<<<<< HEAD
 			return &temp.i.inode
+=======
+			inode := &temp.i.inode
+			if stat.Mask&linux.STATX_UID != 0 {
+				inode.uid = atomicbitops.FromUint32(stat.Uid)
+			}
+			if stat.Mask&linux.STATX_GID != 0 {
+				inode.gid = atomicbitops.FromUint32(stat.Gid)
+			}
+			if stat.Mask&linux.STATX_SIZE != 0 {
+				inode.size = atomicbitops.FromUint64(stat.Size)
+			}
+			if stat.Blksize != 0 {
+				inode.blockSize = atomicbitops.FromUint32(stat.Blksize)
+			}
+			if stat.Mask&linux.STATX_ATIME != 0 {
+				inode.atime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Atime))
+			} else {
+				inode.atime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
+			}
+			if stat.Mask&linux.STATX_MTIME != 0 {
+				inode.mtime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Mtime))
+			} else {
+				inode.mtime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
+			}
+			if stat.Mask&linux.STATX_CTIME != 0 {
+				inode.ctime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Ctime))
+			} else {
+				// Approximate ctime with mtime if ctime isn't available.
+				inode.ctime = atomicbitops.FromInt64(inode.mtime.Load())
+			}
+			if stat.Mask&linux.STATX_BTIME != 0 {
+				inode.btime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Btime))
+				inode.btimeValid = atomicbitops.FromBool(true)
+			}
+			if stat.Mask&linux.STATX_NLINK != 0 {
+				inode.nlink = atomicbitops.FromUint32(stat.Nlink)
+			} else {
+				if isDir {
+					inode.nlink = atomicbitops.FromUint32(2)
+				} else {
+					inode.nlink = atomicbitops.FromUint32(1)
+				}
+			}
+			inode.attrTime = atomicbitops.FromInt64(now)
+			return inode
+>>>>>>> ad16dd78 (gofer: add --file-access-mounts-ttl revalidation TTL for shared mounts)
 		})
 
 	temp.d.init()
+	temp.d.validatedAt = atomicbitops.FromInt64(now)
 	// If this dentry adopted a cached inode that already carries a bound-socket
 	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
 	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
@@ -1020,7 +1070,11 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 	// helps with readability and makes code less error prone.
 	start := state.start.inode.impl.(*directfsInode)
 	if state.refreshStart {
-		start.updateMetadata(ctx)
+		start.metadataMu.Lock()
+		if err := start.inode.updateMetadataLocked(ctx, noHandle); err == nil && state.now != 0 {
+			start.attrTime.Store(state.now)
+		}
+		start.metadataMu.Unlock()
 	}
 
 	parent := start
@@ -1053,6 +1107,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 
 		// The file at this path hasn't changed. Just update cached metadata.
 		d.inode.impl.(*directfsInode).updateMetadataFromStatxLocked(&stat) // +checklocksforce: i.metadataMu is locked above.
+		d.markValidated(state.now)
 		d.inode.metadataMu.Unlock()
 
 		// Advance parent.
