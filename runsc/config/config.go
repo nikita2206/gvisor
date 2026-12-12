@@ -370,6 +370,11 @@ type Config struct {
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
+	// MMapPopulateFixedFileMax is the maximum length in bytes of read-only
+	// MAP_FIXED|MAP_PRIVATE file mappings (program segments) that are mapped
+	// eagerly when created. 0 disables eager population.
+	MMapPopulateFixedFileMax uint64 `flag:"mmap-populate-fixed-file-max"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
