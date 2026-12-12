@@ -138,6 +138,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 	flagSet.Uint64("mmap-populate-fixed-file-max", 0, "maximum length in bytes of read-only MAP_FIXED|MAP_PRIVATE file mappings (program and shared library segments) to map into the address space when created instead of on first access; 0 disables.")
+	flagSet.Bool("mprotect-remap", false, "make mprotect() replace the address space mappings of pages whose permissions it reduces, instead of unmapping them so that their next access faults (e.g. RELRO segments made read-only by ld.so).")
 
 	// Flags that control sandbox runtime behavior: FS related.
 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")

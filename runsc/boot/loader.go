@@ -1202,6 +1202,7 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 
 	log.Infof("Platform: %s", platformName)
 	mm.SetFixedFilePopulateMax(conf.MMapPopulateFixedFileMax)
+	mm.SetMProtectRemap(conf.MProtectRemap)
 	plat, err := p.New(platform.Options{
 		DeviceFile:             deviceFile,
 		DisableSyscallPatching: platformName == "systrap" && conf.SystrapDisableSyscallPatching,
