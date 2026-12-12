@@ -92,6 +92,9 @@ type State struct {
 	// Used to revert the patches when patching is disabled dynamically, and to restart instructions
 	// if a thread faults on an instruction being unpatched.
 	patches map[hostarch.Addr]uint32
+	// trapCounts counts trapped executions of patchable syscall sites that
+	// have not been patched yet; see shouldPatchLocked.
+	trapCounts map[hostarch.Addr]uint32 `state:"nosave"`
 }
 
 // New returns the new state structure.
@@ -275,6 +278,9 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 
 	sysno := ac.SyscallNo()
 	patchAddr := ac.IP() - uintptr(jmpInstLen)
+	if !s.shouldPatchLocked(hostarch.Addr(patchAddr)) {
+		return nil
+	}
 
 	var prevCode [jmpInstLen]uint8
 	if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(patchAddr), prevCode[:]); err != nil {
@@ -355,6 +361,44 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		s.patches[hostarch.Addr(patchAddr)] = uint32(sysno)
 	}
 	return nil
+}
+
+// maxTrapCounts bounds the number of not-yet-patched syscall sites whose trap
+// counts are tracked per address space. Sites seen after the limit is reached
+// are patched on their first trap, as if patchThreshold were 1.
+const maxTrapCounts = 4096
+
+// shouldPatchLocked records a trapped execution of the patchable syscall site
+// at patchAddr and returns true if the site has now trapped patchThreshold
+// times in this address space.
+//
+// Patching a site costs a copy-on-write break of its code page, the remote
+// unmap of that page, a page fault to map the copy back and, after the first
+// patch, a trap table that every fork() of the address space copies eagerly.
+// Short-lived processes (fork+exec of shell commands) trap at most sites only a
+// few times, so deferring the patch until a site is hot avoids that cost while
+// hot sites in long-running processes are still patched.
+//
+// Preconditions: s.mu must be locked.
+func (s *State) shouldPatchLocked(patchAddr hostarch.Addr) bool {
+	threshold := patchThreshold.Load()
+	if threshold <= 1 {
+		return true
+	}
+	n, ok := s.trapCounts[patchAddr]
+	if !ok && len(s.trapCounts) >= maxTrapCounts {
+		return true
+	}
+	n++
+	if n >= threshold {
+		delete(s.trapCounts, patchAddr)
+		return true
+	}
+	if s.trapCounts == nil {
+		s.trapCounts = make(map[hostarch.Addr]uint32)
+	}
+	s.trapCounts[patchAddr] = n
+	return false
 }
 
 // loadTableLocked initializes s.tableAddr and s.nextTrap from the trap table

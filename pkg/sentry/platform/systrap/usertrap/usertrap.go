@@ -39,7 +39,11 @@
 // +checkalignedignore
 package usertrap
 
-import "fmt"
+import (
+	"fmt"
+
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+)
 
 var (
 	// ErrFaultRestart indicates that the current stub thread has to be restarted.
@@ -47,3 +51,18 @@ var (
 	// ErrFaultSyscall indicates that the current fault has to be handled as a system call.
 	ErrFaultSyscall = fmt.Errorf("need to handle as syscall")
 )
+
+// DefaultPatchThreshold is the default number of times a syscall site must
+// trap before it is patched.
+const DefaultPatchThreshold = 8
+
+// patchThreshold is the number of times a patchable syscall site must trap in
+// an address space before it is patched. Values <= 1 patch on the first trap.
+var patchThreshold = atomicbitops.FromUint32(DefaultPatchThreshold)
+
+// SetPatchThreshold sets the number of times a patchable syscall site must trap
+// in an address space before it is patched. 0 and 1 patch a site on its first
+// trap.
+func SetPatchThreshold(n uint32) {
+	patchThreshold.Store(n)
+}

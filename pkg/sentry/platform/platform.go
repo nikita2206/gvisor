@@ -634,6 +634,11 @@ type Options struct {
 	// syscalls invocations sites at runtime.
 	DisableSyscallPatching bool
 
+	// SyscallPatchThreshold is the number of times Systrap lets a patchable
+	// syscall site trap in an address space before patching it. 1 patches
+	// sites on their first trap; 0 selects the platform default.
+	SyscallPatchThreshold uint32
+
 	// DisableFastPath, if true, completely disables the Systrap fast path.
 	DisableFastPath bool
 
