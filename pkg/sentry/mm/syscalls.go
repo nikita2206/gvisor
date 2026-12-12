@@ -751,7 +751,12 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		mm.pmas.MergeOutsideRange(ar)
 	}()
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
-	var didUnmapAS bool
+	var didUnmapAS, remapAS bool
+	defer func() {
+		if remapAS {
+			mm.remapProtectedASLocked(ar)
+		}
+	}()
 	for {
 		// Check for permission validity before splitting vmas, for consistency
 		// with Linux.
@@ -779,10 +784,16 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 				pseg = mm.pmas.Isolate(pseg, vseg.Range())
 				pma := pseg.ValuePtr()
 				if !effectivePerms.SupersetOf(pma.effectivePerms) && !didUnmapAS {
-					// Unmap all of ar, not just vseg.Range(), to minimize host
-					// syscalls.
-					mm.unmapASLocked(ar)
-					didUnmapAS = true
+					if mprotectRemap.Load() {
+						// AddressSpace mappings of ar are updated by
+						// remapProtectedASLocked() before returning.
+						remapAS = true
+					} else {
+						// Unmap all of ar, not just vseg.Range(), to
+						// minimize host syscalls.
+						mm.unmapASLocked(ar)
+						didUnmapAS = true
+					}
 				}
 				pma.effectivePerms = effectivePerms.Intersect(pma.translatePerms)
 				if pma.needCOW {
@@ -799,6 +810,55 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 		vseg, _ = vseg.NextNonEmpty()
 		if !vseg.Ok() {
 			return linuxerr.ENOMEM
+		}
+	}
+}
+
+// mprotectRemap is true if MProtect replaces the AddressSpace mappings of pmas
+// whose permissions it reduces instead of unmapping them.
+var mprotectRemap atomicbitops.Bool
+
+// SetMProtectRemap sets whether MProtect replaces the AddressSpace mappings of
+// pmas whose permissions it reduces, rather than unmapping them so that the
+// next access to them faults.
+func SetMProtectRemap(remap bool) {
+	mprotectRemap.Store(remap)
+}
+
+// maxRemapProtectedPMAs is the maximum number of pmas whose AddressSpace
+// mappings remapProtectedASLocked replaces individually; beyond that, all of
+// the range is unmapped with a single host syscall.
+const maxRemapProtectedPMAs = 4
+
+// remapProtectedASLocked updates the AddressSpace mappings of addresses in ar
+// after MProtect reduced the permissions of pmas in ar. Rather than unmapping
+// ar, which makes the next access to each page fault (e.g. to the RELRO
+// segments that ld.so makes read-only right before using them), it replaces
+// the mappings of a few pmas with mappings that have their new permissions.
+// AddressSpace mappings only exist for addresses with pmas, so gaps between
+// pmas need no update.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) remapProtectedASLocked(ar hostarch.AddrRange) {
+	if mm.as == nil {
+		return
+	}
+	n := 0
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		if n++; n > maxRemapProtectedPMAs {
+			mm.unmapASLocked(ar)
+			return
+		}
+	}
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		pma := pseg.ValuePtr()
+		pmaAR := pseg.Range().Intersect(ar)
+		perms := pma.effectivePerms
+		if pma.needCOW {
+			perms.Write = false
+		}
+		if !perms.Any() || mm.as.MapFile(pmaAR.Start, pma.file, pseg.fileRangeOf(pmaAR), perms, false /* precommit */) != nil {
+			mm.unmapASLocked(pmaAR)
 		}
 	}
 }

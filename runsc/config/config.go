@@ -375,6 +375,10 @@ type Config struct {
 	// eagerly when created. 0 disables eager population.
 	MMapPopulateFixedFileMax uint64 `flag:"mmap-populate-fixed-file-max"`
 
+	// MProtectRemap makes mprotect() replace the mappings of pages whose
+	// permissions it reduces instead of unmapping them.
+	MProtectRemap bool `flag:"mprotect-remap"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
