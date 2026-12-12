@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -170,11 +171,32 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// subsequently need to checkpoint.
 		mm.populateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectDefault)
 
+	case opts.Mappable != nil && opts.Private && opts.Fixed && !opts.Perms.Write && uint64(length) <= fixedFilePopulateMax.Load():
+		// Read-only program segments (text, rodata) mapped by the ELF loader
+		// and by ld.so (which maps each segment of a shared library with
+		// MAP_FIXED into a reserved range) are almost always accessed, each
+		// costing a page fault to map. Map them eagerly instead. Writable
+		// segments are excluded since their first write faults anyway to
+		// break copy-on-write. Like MAP_POPULATE without
+		// RequirePlatformEffect, this is best-effort.
+		mm.populateVMAAndUnlock(ctx, vseg, ar, memmap.PlatformEffectDefault)
+
 	default:
 		mm.mappingMu.Unlock()
 	}
 
 	return ar.Start, nil
+}
+
+// fixedFilePopulateMax is the maximum length of a MAP_FIXED|MAP_PRIVATE file
+// mapping that MMap populates eagerly. 0 disables eager population.
+var fixedFilePopulateMax atomicbitops.Uint64
+
+// SetFixedFilePopulateMax sets the maximum length in bytes of MAP_FIXED
+// MAP_PRIVATE file mappings that are mapped into the AddressSpace when created
+// rather than on first access. 0 disables eager population.
+func SetFixedFilePopulateMax(n uint64) {
+	fixedFilePopulateMax.Store(n)
 }
 
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
