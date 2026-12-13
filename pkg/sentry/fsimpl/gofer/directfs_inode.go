@@ -166,54 +166,8 @@ func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 			}
 			temp.i.inode.initMetadataFromHostStatx(&stat, isDir)
 			temp.i.inode.init(&temp.i)
-<<<<<<< HEAD
+			temp.i.inode.attrTime = atomicbitops.FromInt64(now)
 			return &temp.i.inode
-=======
-			inode := &temp.i.inode
-			if stat.Mask&linux.STATX_UID != 0 {
-				inode.uid = atomicbitops.FromUint32(stat.Uid)
-			}
-			if stat.Mask&linux.STATX_GID != 0 {
-				inode.gid = atomicbitops.FromUint32(stat.Gid)
-			}
-			if stat.Mask&linux.STATX_SIZE != 0 {
-				inode.size = atomicbitops.FromUint64(stat.Size)
-			}
-			if stat.Blksize != 0 {
-				inode.blockSize = atomicbitops.FromUint32(stat.Blksize)
-			}
-			if stat.Mask&linux.STATX_ATIME != 0 {
-				inode.atime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Atime))
-			} else {
-				inode.atime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
-			}
-			if stat.Mask&linux.STATX_MTIME != 0 {
-				inode.mtime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Mtime))
-			} else {
-				inode.mtime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
-			}
-			if stat.Mask&linux.STATX_CTIME != 0 {
-				inode.ctime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Ctime))
-			} else {
-				// Approximate ctime with mtime if ctime isn't available.
-				inode.ctime = atomicbitops.FromInt64(inode.mtime.Load())
-			}
-			if stat.Mask&linux.STATX_BTIME != 0 {
-				inode.btime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Btime))
-				inode.btimeValid = atomicbitops.FromBool(true)
-			}
-			if stat.Mask&linux.STATX_NLINK != 0 {
-				inode.nlink = atomicbitops.FromUint32(stat.Nlink)
-			} else {
-				if isDir {
-					inode.nlink = atomicbitops.FromUint32(2)
-				} else {
-					inode.nlink = atomicbitops.FromUint32(1)
-				}
-			}
-			inode.attrTime = atomicbitops.FromInt64(now)
-			return inode
->>>>>>> ad16dd78 (gofer: add --file-access-mounts-ttl revalidation TTL for shared mounts)
 		})
 
 	temp.d.init()
