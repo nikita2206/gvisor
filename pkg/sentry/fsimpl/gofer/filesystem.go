@@ -454,11 +454,13 @@ func (fs *filesystem) resolveOrStatLeafLocked(ctx context.Context, vfsRP *vfs.Re
 // for the final path component rp.Component() in directory parent. If it
 // returns ok == false, the caller must resolve the component normally.
 //
-// Under InteropModeShared, every walk to a cached dentry already stats its
-// remote file to revalidate it, so a dentry created only to be stat'ed never
-// saves a remote operation later. With directfs, skipping it saves opening a
-// host FD (and closing it on eviction) and keeps such dentries from evicting
-// useful ones from the dentry cache.
+// Under InteropModeShared without a revalidation TTL, every walk to a cached
+// dentry already stats its remote file to revalidate it, so a dentry created
+// only to be stat'ed never saves a remote operation later. With directfs,
+// skipping it saves opening a host FD (and closing it on eviction) and keeps
+// such dentries from evicting useful ones from the dentry cache. With a
+// revalidation TTL, a cached dentry lets later stats skip the remote
+// filesystem, so the fast path is not taken.
 //
 // Preconditions:
 //   - fs.renameMu must be locked.
@@ -467,7 +469,7 @@ func (fs *filesystem) resolveOrStatLeafLocked(ctx context.Context, vfsRP *vfs.Re
 //
 // +checklocksread:parent.opMu
 func (fs *filesystem) statUncachedLeafLocked(rp resolvingPath, parent *dentry, stat *linux.Statx) (ok bool, err error) {
-	if fs.opts.interop != InteropModeShared || rp.MustBeDir() || !parent.isDir() {
+	if fs.opts.interop != InteropModeShared || fs.opts.revalidateTTL != 0 || rp.MustBeDir() || !parent.isDir() {
 		return false, nil
 	}
 	dirInode, isDirectfs := parent.inode.impl.(*directfsInode)
