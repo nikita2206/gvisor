@@ -20,20 +20,32 @@ import (
 
 const syscallStubMessageOffset = hostarch.PageSize
 
+// syscallBatchCap is the number of request slots in syscallSentryMessage. The
+// number of requests a stub syscall thread executes per round trip is
+// stubSyscallBatchMax, which is architecture-specific and at most
+// syscallBatchCap.
+const syscallBatchCap = 64
+
+// syscallRequest is a system call to be executed by a stub syscall thread.
+type syscallRequest struct {
+	sysno uint64
+	args  [6]uint64
+}
+
 // syscallSentryMessage is a shared message that can be changed only from the
 // Sentry and a stub process can only read it.
 type syscallSentryMessage struct {
-	state  uint32
-	unused uint32
-	sysno  uint64
-	args   [6]uint64
+	state uint32
+	// count is the number of requests in reqs to execute, in order.
+	count uint32
+	reqs  [syscallBatchCap]syscallRequest
 }
 
 // syscallStubMessage is a shared message that can be changed from a stub
-// process. It is used to notify the Sentry that a requested system call has
-// been executed.
+// process. It is used to notify the Sentry that requested system calls have
+// been executed; ret[i] is the return value of syscallSentryMessage.reqs[i].
 //
 // Attention: It can be compromised by user threads.
 type syscallStubMessage struct {
-	ret uint64
+	ret [syscallBatchCap]uint64
 }

@@ -196,6 +196,20 @@ type MemoryManager struct {
 	// +checklocks:activeMu
 	capturedInvalidations []invalidateArgs `state:"nosave"`
 
+	// If deferFaultUnmaps is true, getPMAsInternalLocked hands the
+	// AddressSpace unmappings and memmap.File references that it releases to
+	// mm.deferUnmapASLocked and faultPFDRs respectively, so that
+	// HandleUserFault can perform the unmappings in the same platform call
+	// that maps the faulting address. Neither field needs to be saved since
+	// they are only used by HandleUserFault while activeMu is locked for
+	// writing.
+	//
+	// +checklocks:activeMu
+	deferFaultUnmaps bool `state:"nosave"`
+
+	// +checklocks:activeMu
+	faultPFDRs *pendingFileDecRefs `state:"nosave"`
+
 	// dumpability describes if and how this MemoryManager may be dumped to
 	// userspace. This is read under kernel.TaskSet.mu, so it can't be protected
 	// by metadataMu.

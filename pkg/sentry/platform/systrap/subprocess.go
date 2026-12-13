@@ -165,6 +165,11 @@ type subprocess struct {
 	syscallThreadMu sync.Mutex
 	syscallThread   *syscallThread
 
+	// pendingUnmaps are munmap requests queued by DeferUnmap. They are
+	// executed in the same stub round trip as the next MapFile, Unmap or
+	// FlushUnmaps call. pendingUnmaps is protected by syscallThreadMu.
+	pendingUnmaps []syscallRequest
+
 	// sysmsgThreadsMu protects sysmsgThreads
 	sysmsgThreadsMu sync.RWMutex
 	// sysmsgThreads is a collection of all active sysmsg threads in the
@@ -511,10 +516,10 @@ func (s *subprocess) mapPrivateRegions() {
 //
 // This will panic on failure (which should never happen).
 func (s *subprocess) unmap() {
-	s.Unmap(0, uint64(stubStart))
 	if maximumUserAddress != stubEnd {
-		s.Unmap(hostarch.Addr(stubEnd), uint64(maximumUserAddress-stubEnd))
+		s.DeferUnmap(hostarch.Addr(stubEnd), uint64(maximumUserAddress-stubEnd))
 	}
+	s.Unmap(0, uint64(stubStart))
 }
 
 // Release makes the subprocess available for reuse, or cleans it up if it died
@@ -1061,17 +1066,64 @@ func (s *subprocess) kickSysmsgThread() bool {
 	return true
 }
 
-// syscall executes the given system call without handling interruptions.
-func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
+// syscall executes the munmap requests queued by DeferUnmap followed by req,
+// if req is not nil, without handling interruptions, and returns the result of
+// req.
+func (s *subprocess) syscall(req *syscallRequest) (uintptr, error) {
 	var ret uintptr
 	err := s.withAliveRLock(func() error {
 		s.syscallThreadMu.Lock()
 		defer s.syscallThreadMu.Unlock()
-		r, err := s.syscallThread.syscall(sysno, args...)
+		r, err := s.executeLocked(req)
 		ret = r
 		return err
 	})
 	return ret, err
+}
+
+// executeLocked executes s.pendingUnmaps followed by req, if req is not nil, in
+// as few stub round trips as possible, and returns the result of req.
+//
+// Preconditions: s.syscallThreadMu is locked.
+func (s *subprocess) executeLocked(req *syscallRequest) (uintptr, error) {
+	t := s.syscallThread
+	pending := s.pendingUnmaps
+	s.pendingUnmaps = s.pendingUnmaps[:0]
+	for len(pending) != 0 || req != nil {
+		n := min(len(pending), stubSyscallBatchMax)
+		for i := range n {
+			t.setRequest(i, &pending[i])
+		}
+		pending = pending[n:]
+		// If there is room left, req is the last request of this batch.
+		last := req != nil && n < stubSyscallBatchMax
+		total := n
+		if last {
+			t.setRequest(n, req)
+			total++
+		}
+		if err := t.execute(total); err != nil {
+			return 0, err
+		}
+		for i := range n {
+			if _, err := t.result(i); err != nil {
+				// We never expect this to happen.
+				args := &t.sentryMessage.reqs[i].args
+				panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", args[0], args[1], err))
+			}
+		}
+		if last {
+			return t.result(n)
+		}
+	}
+	return 0, nil
+}
+
+func munmapRequest(addr hostarch.Addr, length uint64) syscallRequest {
+	return syscallRequest{
+		sysno: unix.SYS_MUNMAP,
+		args:  [6]uint64{uint64(addr), length},
+	}
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
@@ -1084,26 +1136,42 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 	if precommit {
 		flags |= unix.MAP_POPULATE
 	}
-	_, err = s.syscall(
-		unix.SYS_MMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(fr.Length())},
-		arch.SyscallArgument{Value: uintptr(at.Prot())},
-		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
+	_, err = s.syscall(&syscallRequest{
+		sysno: unix.SYS_MMAP,
+		args: [6]uint64{
+			uint64(addr),
+			fr.Length(),
+			uint64(at.Prot()),
+			uint64(flags | unix.MAP_SHARED | unix.MAP_FIXED),
+			uint64(fd),
+			fr.Start,
+		},
+	})
 	return err
 }
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
-	_, err := s.syscall(
-		unix.SYS_MUNMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(length)})
+	req := munmapRequest(addr, length)
+	_, err := s.syscall(&req)
 	if err != nil && err != errDeadSubprocess {
 		// We never expect this to happen.
 		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+	}
+}
+
+// DeferUnmap implements platform.UnmapDeferrer.DeferUnmap.
+func (s *subprocess) DeferUnmap(addr hostarch.Addr, length uint64) {
+	s.syscallThreadMu.Lock()
+	defer s.syscallThreadMu.Unlock()
+	s.pendingUnmaps = append(s.pendingUnmaps, munmapRequest(addr, length))
+}
+
+// FlushUnmaps implements platform.UnmapDeferrer.FlushUnmaps.
+func (s *subprocess) FlushUnmaps() {
+	_, err := s.syscall(nil)
+	if err != nil && err != errDeadSubprocess {
+		panic(fmt.Sprintf("FlushUnmaps failed: %v", err))
 	}
 }
 

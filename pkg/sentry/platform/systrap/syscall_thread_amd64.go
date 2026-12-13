@@ -26,6 +26,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
+// stubSyscallBatchMax is the maximum number of requests the stub syscall
+// thread executes per round trip (see seccomp_loop and syscall_loop in stub_amd64.s).
+const stubSyscallBatchMax = syscallBatchCap
+
 func (t *syscallThread) detach() {
 	p := t.thread
 

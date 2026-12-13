@@ -35,8 +35,9 @@
 
 // syscallSentryMessage offsets.
 #define SENTRY_MESSAGE_STATE 0  // +checkoffset . syscallSentryMessage.state
-#define SENTRY_MESSAGE_SYSNO 8  // +checkoffset . syscallSentryMessage.sysno
-#define SENTRY_MESSAGE_ARGS  16 // +checkoffset . syscallSentryMessage.args
+// The arm64 stub only executes the first request (stubSyscallBatchMax is 1).
+#define SENTRY_MESSAGE_SYSNO 8  // +checkoffset . syscallSentryMessage.reqs
+#define SENTRY_MESSAGE_ARGS  16
 #define SENTRY_MESSAGE_ARG0  (SENTRY_MESSAGE_ARGS + 0*8)
 #define SENTRY_MESSAGE_ARG1  (SENTRY_MESSAGE_ARGS + 1*8)
 #define SENTRY_MESSAGE_ARG2  (SENTRY_MESSAGE_ARGS + 2*8)

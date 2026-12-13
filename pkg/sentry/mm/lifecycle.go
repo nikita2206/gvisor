@@ -226,11 +226,12 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	}
 	srcvseg := mm.vmas.FirstSegment()
 	dstpgap := mm2.pmas.FirstGap()
+	// Unmappings of pmas made copy-on-write are deferred and performed in a
+	// single platform call before returning.
 	var unmapAR hostarch.AddrRange
 	defer func() {
-		if unmapAR.Length() != 0 {
-			mm.unmapASLocked(unmapAR)
-		}
+		mm.deferUnmapASLocked(unmapAR)
+		mm.flushASUnmapsLocked()
 	}()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	for srcpseg := mm.pmas.FirstSegment(); srcpseg.Ok(); srcpseg = srcpseg.NextSegment() {
@@ -319,9 +320,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 				if unmapAR.End == srcpseg.Start() {
 					unmapAR.End = srcpseg.End()
 				} else {
-					if unmapAR.Length() != 0 {
-						mm.unmapASLocked(unmapAR)
-					}
+					mm.deferUnmapASLocked(unmapAR)
 					unmapAR = srcpseg.Range()
 				}
 				pma.effectivePerms.Write = false

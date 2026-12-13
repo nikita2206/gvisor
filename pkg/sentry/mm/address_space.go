@@ -151,3 +151,35 @@ func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	ar = ar.Intersect(mm.applicationAddrRange())
 	mm.as.Unmap(ar.Start, uint64(ar.Length()))
 }
+
+// deferUnmapASLocked is equivalent to unmapASLocked, except that if mm.as
+// implements platform.UnmapDeferrer, the unmapping may be delayed until the
+// next call to mm.as.MapFile, mm.as.Unmap or mm.flushASUnmapsLocked, and
+// performed together with it. Callers must call mm.flushASUnmapsLocked before
+// unlocking mm.activeMu and before releasing references on pages that may be
+// mapped in ar.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) deferUnmapASLocked(ar hostarch.AddrRange) {
+	if ar.Length() == 0 || mm.as == nil {
+		return
+	}
+	d, ok := mm.as.(platform.UnmapDeferrer)
+	if !ok {
+		mm.unmapASLocked(ar)
+		return
+	}
+	if ar = ar.Intersect(mm.applicationAddrRange()); ar.Length() != 0 {
+		d.DeferUnmap(ar.Start, uint64(ar.Length()))
+	}
+}
+
+// flushASUnmapsLocked performs all unmappings delayed by
+// mm.deferUnmapASLocked.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) flushASUnmapsLocked() {
+	if d, ok := mm.as.(platform.UnmapDeferrer); ok {
+		d.FlushUnmaps()
+	}
+}
