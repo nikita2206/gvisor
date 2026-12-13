@@ -86,6 +86,11 @@ type FilesystemOptions struct {
 	// LowerRoots contains the roots of the immutable lower layers of the
 	// overlay. LowerRoots is immutable.
 	LowerRoots []vfs.VirtualDentry
+
+	// MaxCachedDentries is the maximum number of dentries without references
+	// that the filesystem retains for reuse by later path resolution. If it is
+	// 0, dentries are destroyed as soon as they become unreferenced.
+	MaxCachedDentries uint64
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -147,6 +152,26 @@ type filesystem struct {
 
 	// MaxFilenameLen is the maximum filename length allowed by the overlayfs.
 	maxFilenameLen uint64
+
+	// cachedDentriesHead and cachedDentriesTail are the most and least
+	// recently used ends of an LRU list, linked by dentry.cachedNext and
+	// dentry.cachedPrev, of dentries that are retained after becoming
+	// unreferenced so that path resolution can reuse them instead of looking
+	// them up on each layer again. cachedDentriesLen is the number of dentries
+	// in the list. released is set by Release, after which unreferenced
+	// dentries are no longer cached. These fields are protected by renameMu
+	// locked for writing.
+	cachedDentriesHead *dentry
+	cachedDentriesTail *dentry
+	cachedDentriesLen  uint64
+	released           bool
+
+	// If flushCachedDentries is true, a directory with lower layers has been
+	// renamed by an ongoing RenameAt, so renameMuUnlockAndCheckDrop destroys
+	// unreferenced dentries instead of caching them and then evicts all cached
+	// dentries. flushCachedDentries is protected by renameMu locked for
+	// writing.
+	flushCachedDentries bool `state:"nosave"`
 }
 
 // +stateify savable
@@ -469,6 +494,16 @@ func clonePrivateMount(vfsObj *vfs.VirtualFilesystem, vd vfs.VirtualDentry, forc
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	// Destroy cached dentries, releasing their references on the layers and
+	// on their parents, and stop caching dentries that become unreferenced
+	// from now on.
+	fs.renameMu.Lock()
+	fs.released = true
+	for fs.cachedDentriesTail != nil {
+		fs.evictCachedDentryLocked(ctx)
+	}
+	fs.renameMu.Unlock()
+
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	vfsObj.PutAnonBlockDevMinor(fs.dirDevMinor)
 	for _, lowerDevMinor := range fs.lowerDevMinors {
@@ -675,6 +710,14 @@ type dentry struct {
 	// dirInoHash is the entry hash in fs.dirInoCache. This is only set for
 	// directories.
 	dirInoHash layerDevNoAndIno
+
+	// If cached is true, d is in its filesystem's list of cached dentries,
+	// in which cachedPrev is the next more recently used dentry and
+	// cachedNext the next less recently used dentry. These fields are
+	// protected by fs.renameMu locked for writing.
+	cached     bool
+	cachedPrev *dentry
+	cachedNext *dentry
 }
 
 // newDentry creates a new dentry. The dentry initially has no references; it
@@ -768,7 +811,84 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 		return
 	}
 
+	// Unless the filesystem is being released or flushed, retain non-root
+	// dentries that have not been deleted, so that path resolution can reuse
+	// them.
+	fs := d.fs
+	if fs.opts.MaxCachedDentries != 0 && !fs.released && !fs.flushCachedDentries && !d.vfsd.IsDead() && d.parent.Load() != nil {
+		fs.cacheDentryLocked(d)
+		for fs.cachedDentriesLen > fs.opts.MaxCachedDentries {
+			fs.evictCachedDentryLocked(ctx)
+		}
+		return
+	}
+
 	// Refs is still zero; destroy it.
+	d.destroyLocked(ctx)
+}
+
+// cacheDentryLocked inserts d at the most recently used end of fs' list of
+// cached dentries, or moves it there if it is already cached.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) cacheDentryLocked(d *dentry) {
+	if d.cached {
+		if fs.cachedDentriesHead == d {
+			return
+		}
+		fs.uncacheDentryLocked(d)
+	}
+	d.cached = true
+	d.cachedPrev = nil
+	d.cachedNext = fs.cachedDentriesHead
+	if fs.cachedDentriesHead != nil {
+		fs.cachedDentriesHead.cachedPrev = d
+	} else {
+		fs.cachedDentriesTail = d
+	}
+	fs.cachedDentriesHead = d
+	fs.cachedDentriesLen++
+}
+
+// uncacheDentryLocked removes d from fs' list of cached dentries if it is
+// cached.
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) uncacheDentryLocked(d *dentry) {
+	if !d.cached {
+		return
+	}
+	if d.cachedPrev != nil {
+		d.cachedPrev.cachedNext = d.cachedNext
+	} else {
+		fs.cachedDentriesHead = d.cachedNext
+	}
+	if d.cachedNext != nil {
+		d.cachedNext.cachedPrev = d.cachedPrev
+	} else {
+		fs.cachedDentriesTail = d.cachedPrev
+	}
+	d.cached = false
+	d.cachedPrev = nil
+	d.cachedNext = nil
+	fs.cachedDentriesLen--
+}
+
+// evictCachedDentryLocked removes the least recently used dentry from fs'
+// list of cached dentries, and destroys it unless it has been referenced or
+// watched since it was cached (in which case checkDropLocked will cache it
+// again when it becomes droppable).
+//
+// Preconditions: fs.renameMu must be locked for writing.
+func (fs *filesystem) evictCachedDentryLocked(ctx context.Context) {
+	d := fs.cachedDentriesTail
+	if d == nil {
+		return
+	}
+	fs.uncacheDentryLocked(d)
+	if d.refs.Load() != 0 || d.watches.Size() != 0 {
+		return
+	}
 	d.destroyLocked(ctx)
 }
 
@@ -787,6 +907,7 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 	default:
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
+	d.fs.uncacheDentryLocked(d)
 
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)

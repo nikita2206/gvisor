@@ -358,6 +358,11 @@ type Config struct {
 	// used.
 	DCache int `flag:"dcache"`
 
+	// OverlayDCache sets the number of unreferenced dentries that each overlay
+	// filesystem retains for reuse by path resolution. If 0, overlay dentries
+	// are destroyed as soon as they become unreferenced.
+	OverlayDCache int `flag:"overlay-dcache"`
+
 	// IOUring enables support for the IO_URING API calls to perform
 	// asynchronous I/O operations.
 	IOUring bool `flag:"iouring"`

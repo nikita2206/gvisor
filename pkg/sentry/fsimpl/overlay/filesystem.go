@@ -105,15 +105,21 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 
 // +checklocksrelease:fs.renameMu
 func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*dentry) {
-	if *ds == nil {
-		fs.renameMu.Unlock()
-		return
+	if *ds != nil {
+		for _, d := range **ds {
+			d.checkDropLocked(ctx)
+		}
 	}
-	for _, d := range **ds {
-		d.checkDropLocked(ctx)
+	if fs.flushCachedDentries {
+		for fs.cachedDentriesTail != nil {
+			fs.evictCachedDentryLocked(ctx)
+		}
+		fs.flushCachedDentries = false
 	}
 	fs.renameMu.Unlock()
-	putDentrySlice(*ds)
+	if *ds != nil {
+		putDentrySlice(*ds)
+	}
 }
 
 // stepLocked resolves rp.Component() to an existing file, starting from the
@@ -1367,7 +1373,12 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 
 		// An exchanged directory's contents can no longer be merged with
-		// lower layer directories at its new location.
+		// lower layer directories at its new location. Its dentry, and those
+		// of its descendants, still hold the lower layers of its old location,
+		// so drop them once unreferenced.
+		if (renamed.isDir() && len(renamed.lowerVDs) != 0) || (replaced.isDir() && len(replaced.lowerVDs) != 0) {
+			fs.flushCachedDentries = true
+		}
 		if renamed.isDir() {
 			if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 				Name:  fs.xattrOpaque,
@@ -1429,6 +1440,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 	if renamed.isDir() {
+		// renamed's dentry, and those of its descendants, still hold the lower
+		// layers of its old location, so drop them once unreferenced.
+		if len(renamed.lowerVDs) != 0 {
+			fs.flushCachedDentries = true
+		}
 		if err := vfsObj.SetXattrAt(ctx, fs.creds, &newpop, &vfs.SetXattrOptions{
 			Name:  fs.xattrOpaque,
 			Value: "y",

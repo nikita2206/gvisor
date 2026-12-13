@@ -75,6 +75,7 @@ func (f *FilesystemOptions) StateFields() []string {
 	return []string{
 		"UpperRoot",
 		"LowerRoots",
+		"MaxCachedDentries",
 	}
 }
 
@@ -85,6 +86,7 @@ func (f *FilesystemOptions) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
 	stateSinkObject.Save(0, &f.UpperRoot)
 	stateSinkObject.Save(1, &f.LowerRoots)
+	stateSinkObject.Save(2, &f.MaxCachedDentries)
 }
 
 func (f *FilesystemOptions) afterLoad(context.Context) {}
@@ -93,6 +95,7 @@ func (f *FilesystemOptions) afterLoad(context.Context) {}
 func (f *FilesystemOptions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &f.UpperRoot)
 	stateSourceObject.Load(1, &f.LowerRoots)
+	stateSourceObject.Load(2, &f.MaxCachedDentries)
 }
 
 func (fs *filesystem) StateTypeName() string {
@@ -112,6 +115,10 @@ func (fs *filesystem) StateFields() []string {
 		"dirInoCache",
 		"lastDirIno",
 		"maxFilenameLen",
+		"cachedDentriesHead",
+		"cachedDentriesTail",
+		"cachedDentriesLen",
+		"released",
 	}
 }
 
@@ -131,6 +138,10 @@ func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(8, &fs.dirInoCache)
 	stateSinkObject.Save(9, &fs.lastDirIno)
 	stateSinkObject.Save(10, &fs.maxFilenameLen)
+	stateSinkObject.Save(11, &fs.cachedDentriesHead)
+	stateSinkObject.Save(12, &fs.cachedDentriesTail)
+	stateSinkObject.Save(13, &fs.cachedDentriesLen)
+	stateSinkObject.Save(14, &fs.released)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -148,6 +159,10 @@ func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(8, &fs.dirInoCache)
 	stateSourceObject.Load(9, &fs.lastDirIno)
 	stateSourceObject.Load(10, &fs.maxFilenameLen)
+	stateSourceObject.Load(11, &fs.cachedDentriesHead)
+	stateSourceObject.Load(12, &fs.cachedDentriesTail)
+	stateSourceObject.Load(13, &fs.cachedDentriesLen)
+	stateSourceObject.Load(14, &fs.released)
 }
 
 func (l *layerDevNumber) StateTypeName() string {
@@ -266,6 +281,9 @@ func (d *dentry) StateFields() []string {
 		"writeCount",
 		"watches",
 		"dirInoHash",
+		"cached",
+		"cachedPrev",
+		"cachedNext",
 	}
 }
 
@@ -306,6 +324,9 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(23, &d.writeCount)
 	stateSinkObject.Save(24, &d.watches)
 	stateSinkObject.Save(25, &d.dirInoHash)
+	stateSinkObject.Save(26, &d.cached)
+	stateSinkObject.Save(27, &d.cachedPrev)
+	stateSinkObject.Save(28, &d.cachedNext)
 }
 
 // +checklocksignore
@@ -333,6 +354,9 @@ func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(23, &d.writeCount)
 	stateSourceObject.Load(24, &d.watches)
 	stateSourceObject.Load(25, &d.dirInoHash)
+	stateSourceObject.Load(26, &d.cached)
+	stateSourceObject.Load(27, &d.cachedPrev)
+	stateSourceObject.Load(28, &d.cachedNext)
 	stateSourceObject.LoadValue(4, new(*vfs.PosixACL), func(y any) { d.loadAccessACL(ctx, y.(*vfs.PosixACL)) })
 	stateSourceObject.LoadValue(5, new(*vfs.PosixACL), func(y any) { d.loadDefaultACL(ctx, y.(*vfs.PosixACL)) })
 	stateSourceObject.LoadValue(9, new(*dentry), func(y any) { d.loadParent(ctx, y.(*dentry)) })
