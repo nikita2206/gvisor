@@ -27,6 +27,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// DeviceFilterLoadError is returned by cgroup v2's AllowDevices when the
+// kernel refuses to load the BPF device filter (BPF_PROG_LOAD). Loading one
+// needs CAP_BPF or CAP_SYS_ADMIN in the initial user namespace.
+type DeviceFilterLoadError struct {
+	Err error
+}
+
+// Error implements error.Error.
+func (e *DeviceFilterLoadError) Error() string {
+	return fmt.Sprintf("loading device filter: %v", e.Err)
+}
+
+// Unwrap returns the underlying error.
+func (e *DeviceFilterLoadError) Unwrap() error {
+	return e.Err
+}
+
 // DeviceAny matches any device major or minor number in a DeviceRule.
 const DeviceAny = -1
 
@@ -132,7 +149,7 @@ func (c *cgroupV2) AllowDevices(rules []DeviceRule) error {
 	}
 	prog, err := bpfProgLoad(insns)
 	if err != nil {
-		return fmt.Errorf("loading device filter: %w", err)
+		return &DeviceFilterLoadError{Err: err}
 	}
 	defer unix.Close(prog)
 	id, err := bpfProgID(prog)

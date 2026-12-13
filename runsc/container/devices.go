@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
@@ -38,6 +39,7 @@ import (
 var (
 	cpuIdleStateCapEnabled = sandboxsetup.CPUIdleStateCapEnabled
 	hostDeviceRule         = deviceRuleForPath
+	runningInUserNS        = inUserNS
 )
 
 // sandboxDeviceRules returns the device cgroup rules for the host devices that
@@ -238,8 +240,39 @@ func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error
 	if err != nil {
 		return err
 	}
-	if err := cg.AllowDevices(rules); err != nil {
-		return handleCgroupInstallErr(conf, "device cgroup", err)
+	return allowDeviceRules(conf, cg, rules)
+}
+
+// allowDeviceRules lets processes in cg access the devices matched by rules.
+//
+// Loading cgroup v2's BPF device filter needs CAP_BPF or CAP_SYS_ADMIN in the
+// initial user namespace. runsc under rootless Docker or Podman is root only
+// in a user namespace, and the kernel refuses the load with EPERM. There,
+// the sandbox runs without device cgroup confinement, as runsc did before it
+// installed one: the sentry and gofer still only reach the host devices runsc
+// opens for them. Any other failure, including EPERM in the initial user
+// namespace, still fails the container.
+func allowDeviceRules(conf *config.Config, cg cgroup.Cgroup, rules []cgroup.DeviceRule) error {
+	err := cg.AllowDevices(rules)
+	if err == nil {
+		return nil
 	}
-	return nil
+	var loadErr *cgroup.DeviceFilterLoadError
+	if errors.As(err, &loadErr) && errors.Is(err, unix.EPERM) && runningInUserNS() {
+		log.Warningf("Skipping device cgroup confinement: cannot load BPF device filter in a user namespace: %v", err)
+		return nil
+	}
+	return handleCgroupInstallErr(conf, "device cgroup", err)
+}
+
+// inUserNS reports whether runsc runs in a user namespace other than the
+// initial one, like runc's userns.RunningInUserNS: /proc/self/uid_map maps
+// anything but the full ID range onto itself. Without the file the kernel has
+// no user namespaces.
+func inUserNS() bool {
+	data, err := os.ReadFile("/proc/self/uid_map")
+	if err != nil {
+		return false
+	}
+	return !slices.Equal(strings.Fields(string(data)), []string{"0", "0", "4294967295"})
 }
