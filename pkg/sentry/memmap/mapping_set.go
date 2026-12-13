@@ -67,7 +67,8 @@ func (mappingSetFunctions) MaxKey() uint64 {
 
 // ClearValue implements segment.Functions.ClearValue.
 func (mappingSetFunctions) ClearValue(v *MappingsOfRange) {
-	*v = MappingsOfRange{}
+	// The cleared slot is dead; don't allocate an empty map for it.
+	*v = nil
 }
 
 // Merge implements segment.Functions.Merge.
@@ -80,37 +81,42 @@ func (mappingSetFunctions) Merge(r1 MappableRange, val1 MappingsOfRange, r2 Mapp
 		return nil, false
 	}
 
-	merged := make(MappingsOfRange, len(val1))
-
 	// Each MappingOfRange in val1 must have a matching region in val2, forming
-	// one contiguous region.
+	// one contiguous region. Check that before allocating the merged map, so
+	// that failed merge attempts don't allocate.
 	for k1 := range val1 {
 		// We expect val2 to contain a key that forms a contiguous
 		// region with k1.
-		k2 := MappingOfRange{
-			MappingSpace: k1.MappingSpace,
-			AddrRange: hostarch.AddrRange{
-				Start: k1.AddrRange.End,
-				End:   k1.AddrRange.End + hostarch.Addr(r2.Length()),
-			},
-			Writable: k1.Writable,
-		}
-		if _, ok := val2[k2]; !ok {
+		if _, ok := val2[mergeSuccessor(k1, r2)]; !ok {
 			return nil, false
 		}
+	}
 
-		// OK. Add it to the merged map.
+	merged := make(MappingsOfRange, len(val1))
+	for k1 := range val1 {
 		merged[MappingOfRange{
 			MappingSpace: k1.MappingSpace,
 			AddrRange: hostarch.AddrRange{
 				Start: k1.AddrRange.Start,
-				End:   k2.AddrRange.End,
+				End:   mergeSuccessor(k1, r2).AddrRange.End,
 			},
 			Writable: k1.Writable,
 		}] = struct{}{}
 	}
-
 	return merged, true
+}
+
+// mergeSuccessor returns the MappingOfRange that maps r2 contiguously after
+// k1, as used by Merge.
+func mergeSuccessor(k1 MappingOfRange, r2 MappableRange) MappingOfRange {
+	return MappingOfRange{
+		MappingSpace: k1.MappingSpace,
+		AddrRange: hostarch.AddrRange{
+			Start: k1.AddrRange.End,
+			End:   k1.AddrRange.End + hostarch.Addr(r2.Length()),
+		},
+		Writable: k1.Writable,
+	}
 }
 
 // Split implements segment.Functions.Split.

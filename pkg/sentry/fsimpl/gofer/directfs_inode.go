@@ -123,7 +123,7 @@ type directfsInode struct {
 // newDirectfsDentry takes ownership of controlFD
 func (fs *filesystem) newDirectfsDentry(controlFD int) (*dentry, error) {
 	var stat unix.Statx_t
-	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := fsutil.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
 		_ = unix.Close(controlFD)
 		return nil, err
@@ -254,7 +254,7 @@ func (i *directfsInode) openHandle(ctx context.Context, flags uint32, d *dentry)
 	// openat(2) from the parent. Procfs does not exist here. So use parent.
 	// TODO(b/431481259): This does not work for deleted files.
 	flags |= hostOpenFlags
-	openFD, err := unix.Openat(parent.inode.impl.(*directfsInode).controlFD, d.name, int(flags), 0)
+	openFD, err := fsutil.Openat(parent.inode.impl.(*directfsInode).controlFD, d.name, int(flags), 0)
 	if err != nil {
 		return noHandle, err
 	}
@@ -363,7 +363,7 @@ func (i *directfsInode) updateMetadataLocked(h handle) error {
 	}
 
 	var stat unix.Statx_t
-	err := unix.Statx(int(h.fd), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
+	err := fsutil.Statx(int(h.fd), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
 	if handleMuRLocked {
 		// handleMu must be released before updateMetadataFromStatxLocked().
 		i.handleMu.RUnlock() // +checklocksforce: complex case.
@@ -586,7 +586,7 @@ func (i *directfsInode) destroy(ctx context.Context) {
 
 func (i *directfsInode) getHostChild(name string) (*dentry, error) {
 	childFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(i.controlFD, name, flags, 0)
+		return fsutil.Openat(i.controlFD, name, flags, 0)
 	})
 	if err != nil {
 		return nil, err
@@ -704,7 +704,7 @@ func (i *directfsInode) getCreatedChild(name string, uid auth.KUID, gid auth.KGI
 	}
 
 	childFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(i.controlFD, name, flags|extraOpenFlags, 0)
+		return fsutil.Openat(i.controlFD, name, flags|extraOpenFlags, 0)
 	})
 	if err != nil {
 		deleteChild()
@@ -825,7 +825,7 @@ func (i *directfsInode) symlink(name, target string, creds *auth.Credentials, d 
 
 func (i *directfsInode) openCreate(name string, accessFlags uint32, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool, d *dentry) (*dentry, handle, error) {
 	createFlags := unix.O_CREAT | unix.O_EXCL | int(accessFlags) | hostOpenFlags
-	childHandleFD, err := unix.Openat(i.controlFD, name, createFlags, uint32(mode&^linux.FileTypeMask))
+	childHandleFD, err := fsutil.Openat(i.controlFD, name, createFlags, uint32(mode&^linux.FileTypeMask))
 	if err != nil {
 		return nil, noHandle, err
 	}
@@ -905,7 +905,7 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 		return fmt.Errorf("directfsInode.restoreFile called with invalid controlFD")
 	}
 	var stat unix.Statx_t
-	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := fsutil.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
 		_ = unix.Close(controlFD)
 		return fmt.Errorf("failed to stat %q in mount %q: %w", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, err)
 	}
@@ -977,7 +977,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 		var stat unix.Statx_t
 		// Lock metadata *before* getting attributes for d.
 		d.inode.metadataMu.Lock()
-		err := unix.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
+		err := fsutil.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
 		if err != nil && err != unix.ENOENT {
 			d.inode.metadataMu.Unlock()
 			return err

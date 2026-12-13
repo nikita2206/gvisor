@@ -195,11 +195,35 @@ const (
 // Preconditions: Same as IO.CopyFromUser, plus:
 //   - maxlen >= 0.
 func CopyStringIn(ctx context.Context, uio IO, addr hostarch.Addr, maxlen int, opts IOOpts) (string, error) {
-	initLen := maxlen
-	if initLen > copyStringMaxInitBufLen {
-		initLen = copyStringMaxInitBufLen
+	return copyStringIn(ctx, uio, addr, maxlen, opts, nil)
+}
+
+// CopyStringInScratch is equivalent to CopyStringIn, except that it copies the
+// string into scratch first and returns an exactly-sized copy of it, instead
+// of allocating a copyStringMaxInitBufLen-byte buffer for every string and
+// returning a string that keeps all of it alive. Strings that do not fit in
+// scratch are handled as by CopyStringIn. The returned string never aliases
+// scratch, so scratch may be reused as soon as CopyStringInScratch returns.
+//
+// Preconditions: Same as CopyStringIn, plus:
+//   - scratch must not be used concurrently.
+func CopyStringInScratch(ctx context.Context, uio IO, addr hostarch.Addr, maxlen int, opts IOOpts, scratch []byte) (string, error) {
+	return copyStringIn(ctx, uio, addr, maxlen, opts, scratch)
+}
+
+func copyStringIn(ctx context.Context, uio IO, addr hostarch.Addr, maxlen int, opts IOOpts, scratch []byte) (string, error) {
+	var buf []byte
+	// inScratch is true while buf aliases scratch, so the result must be
+	// copied out of it.
+	inScratch := len(scratch) != 0
+	if inScratch {
+		n := min(len(scratch), maxlen)
+		// Cap buf so that growing it below reallocates instead of writing
+		// past n.
+		buf = scratch[:n:n]
+	} else {
+		buf = make([]byte, min(maxlen, copyStringMaxInitBufLen))
 	}
-	buf := make([]byte, initLen)
 	var done int
 	for done < maxlen {
 		// Read up to copyStringIncrement bytes at a time.
@@ -209,7 +233,7 @@ func CopyStringIn(ctx context.Context, uio IO, addr hostarch.Addr, maxlen int, o
 		}
 		end, ok := addr.AddLength(uint64(readlen))
 		if !ok {
-			return gohacks.StringFromImmutableBytes(buf[:done]), linuxerr.EFAULT
+			return stringFromBuf(buf[:done], inScratch), linuxerr.EFAULT
 		}
 		// Shorten the read to avoid crossing page boundaries, since faulting
 		// in a page unnecessarily is expensive. This also ensures that partial
@@ -220,26 +244,38 @@ func CopyStringIn(ctx context.Context, uio IO, addr hostarch.Addr, maxlen int, o
 		}
 		// Ensure that our buffer is large enough to accommodate the read.
 		if done+readlen > len(buf) {
-			newBufLen := len(buf) * 2
+			// A scratch buffer may be shorter than copyStringIncrement, so
+			// doubling alone may not cover the read.
+			newBufLen := max(len(buf)*2, done+readlen)
 			if newBufLen > maxlen {
 				newBufLen = maxlen
 			}
 			buf = append(buf, make([]byte, newBufLen-len(buf))...)
+			inScratch = false
 		}
 		n, err := uio.CopyIn(ctx, addr, buf[done:done+readlen], opts)
 		// Look for the terminating zero byte, which may have occurred before
 		// hitting err.
 		if i := bytes.IndexByte(buf[done:done+n], byte(0)); i >= 0 {
-			return gohacks.StringFromImmutableBytes(buf[:done+i]), nil
+			return stringFromBuf(buf[:done+i], inScratch), nil
 		}
 
 		done += n
 		if err != nil {
-			return gohacks.StringFromImmutableBytes(buf[:done]), err
+			return stringFromBuf(buf[:done], inScratch), err
 		}
 		addr = end
 	}
-	return gohacks.StringFromImmutableBytes(buf), linuxerr.ENAMETOOLONG
+	return stringFromBuf(buf, inScratch), linuxerr.ENAMETOOLONG
+}
+
+// stringFromBuf returns buf as a string, copying it if buf is a caller-owned
+// scratch buffer and taking ownership of it otherwise.
+func stringFromBuf(buf []byte, scratch bool) string {
+	if scratch {
+		return string(buf)
+	}
+	return gohacks.StringFromImmutableBytes(buf)
 }
 
 // CopyOutVec copies bytes from src to the memory mapped at ars in uio. The

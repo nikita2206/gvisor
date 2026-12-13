@@ -659,6 +659,12 @@ type Task struct {
 	// copyScratchBuffer is exclusive to the task goroutine.
 	copyScratchBuffer [copyScratchBufferLen]byte `state:"nosave"`
 
+	// copyStringScratch is the buffer CopyInString reads strings (mostly
+	// paths) into before copying them to an exactly-sized string.
+	//
+	// copyStringScratch is exclusive to the task goroutine.
+	copyStringScratch [copyStringScratchLen]byte `state:"nosave"`
+
 	// blockingTimer is used for blocking timeouts from ktime.SampledClocks.
 	// blockingTimerListener sends to blockingTimerChan when blockingTimer
 	// expires.
@@ -784,6 +790,10 @@ func (t *Task) afterLoad(gocontext.Context) {
 
 // copyScratchBufferLen is the length of Task.copyScratchBuffer.
 const copyScratchBufferLen = 144 // sizeof(struct stat)
+
+// copyStringScratchLen is the length of Task.copyStringScratch. Strings that
+// do not fit (paths longer than 255 bytes) fall back to an allocated buffer.
+const copyStringScratchLen = 256
 
 // CopyScratchBuffer returns a scratch buffer to be used in CopyIn/CopyOut
 // functions. It must only be used within those functions and can only be used

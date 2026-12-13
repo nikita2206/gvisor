@@ -1076,11 +1076,15 @@ afterTrailingSymlink:
 		return nil, linuxerr.ENOTDIR
 	}
 	child.IncRef()
-	defer child.DecRef(ctx)
 	unlock()
 	// child is intentionally not added to ds (which would remove it from the
 	// cache) because doing so regresses performance in practice.
-	return child.open(ctx, rp, &opts)
+	//
+	// The reference is dropped explicitly rather than deferred: a defer after
+	// the afterTrailingSymlink loop is heap-allocated on every open.
+	fd, err := child.open(ctx, rp, &opts)
+	child.DecRef(ctx)
+	return fd, err
 }
 
 // Used to log a rejected fifo open, once.
