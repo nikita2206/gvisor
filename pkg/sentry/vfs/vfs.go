@@ -43,7 +43,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bitmap"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -552,28 +551,12 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 		}
 		fd, err := rp.mount.fs.impl.OpenAt(ctx, rp, *opts)
 		if err == nil {
-			fdCleanup := cleanup.Make(func() {
+			// Checked by a helper with an explicit DecRef rather than a
+			// cleanup.Make closure deferred inside this loop: that cost three
+			// heap allocations on every successful open.
+			if err := checkOpenedFD(ctx, rp, fd, opts); err != nil {
 				fd.DecRef(ctx)
-			})
-			defer fdCleanup.Clean()
-
-			if err := rp.finalizeScoped(ctx, fd.VirtualDentry()); err != nil {
 				return nil, err
-			}
-
-			if opts.FileExec {
-				if fd.Mount().Options().Flags.NoExec {
-					return nil, linuxerr.EACCES
-				}
-
-				// Only a regular file can be executed.
-				stat, err := fd.Stat(ctx, StatOptions{Mask: linux.STATX_TYPE})
-				if err != nil {
-					return nil, err
-				}
-				if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != linux.S_IFREG {
-					return nil, linuxerr.EACCES
-				}
 			}
 
 			// Linux generates IN_OPEN from do_dentry_open() inside vfs_open(),
@@ -581,7 +564,6 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 			// So the order is: IN_OPEN first, then IN_MODIFY.
 			// See https://github.com/torvalds/linux/commit/7b8c9d7bb4570ee4800642009c8f2d9756004552,
 			// merged in Linux 6.5.
-			fdCleanup.Release()
 			fd.Dentry().InotifyWithParent(ctx, linux.IN_OPEN, 0, PathEvent)
 			if opts.Flags&linux.O_TRUNC != 0 && !fd.IsCreated() {
 				fd.Dentry().InotifyWithParent(ctx, linux.IN_MODIFY, 0, PathEvent)
@@ -592,6 +574,29 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 			return nil, err
 		}
 	}
+}
+
+// checkOpenedFD performs the checks OpenAt applies to a file the filesystem
+// opened successfully. On error, the caller must release fd.
+func checkOpenedFD(ctx context.Context, rp *ResolvingPath, fd *FileDescription, opts *OpenOptions) error {
+	if err := rp.finalizeScoped(ctx, fd.VirtualDentry()); err != nil {
+		return err
+	}
+	if opts.FileExec {
+		if fd.Mount().Options().Flags.NoExec {
+			return linuxerr.EACCES
+		}
+
+		// Only a regular file can be executed.
+		stat, err := fd.Stat(ctx, StatOptions{Mask: linux.STATX_TYPE})
+		if err != nil {
+			return err
+		}
+		if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.S_IFMT != linux.S_IFREG {
+			return linuxerr.EACCES
+		}
+	}
+	return nil
 }
 
 // ReadlinkAt returns the target of the symbolic link at the given path.

@@ -579,7 +579,7 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 		}
 		controlFD := d.parent.Load().inode.impl.(*directfsInode).controlFD
 		childFD, err := tryOpen(func(flags int) (int, error) {
-			n, err := unix.Openat(controlFD, d.name, flags, 0)
+			n, err := fsutil.Openat(controlFD, d.name, flags, 0)
 			return n, err
 		})
 		if err != nil {
@@ -595,7 +595,7 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 
 			// Try again...
 			childFD, err = tryOpen(func(flags int) (int, error) {
-				return unix.Openat(controlFD, d.name, flags, 0)
+				return fsutil.Openat(controlFD, d.name, flags, 0)
 			})
 			if err != nil {
 				return fmt.Errorf("failed to open %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)

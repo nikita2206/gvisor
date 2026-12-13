@@ -16,6 +16,7 @@ package fsutil
 
 import (
 	"bytes"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -24,6 +25,62 @@ import (
 
 // UnixDirentMaxSize is the maximum size of unix.Dirent in bytes.
 var UnixDirentMaxSize = int(unsafe.Sizeof(unix.Dirent{}))
+
+// nameBuf holds a NUL-terminated file name of up to NAME_MAX bytes.
+type nameBuf [unix.NAME_MAX + 1]byte
+
+// cName returns name as a NUL-terminated C string, stored in buf if it fits.
+// Unlike unix.BytePtrFromString, it does not heap-allocate for names shorter
+// than len(buf), which includes every single path component. Like
+// unix.BytePtrFromString, it fails with EINVAL if name contains a NUL byte.
+//
+// The returned pointer must be passed to a syscall as uintptr(unsafe.Pointer(p))
+// in the call expression itself, which keeps buf alive and in place for the
+// duration of the call.
+func cName(buf *nameBuf, name string) (*byte, error) {
+	if len(name) >= len(buf) {
+		return unix.BytePtrFromString(name)
+	}
+	if strings.IndexByte(name, 0) >= 0 {
+		return nil, unix.EINVAL
+	}
+	copy(buf[:], name)
+	buf[len(name)] = 0
+	return &buf[0], nil
+}
+
+// errnoErr returns errno as an error, or nil if errno is 0. Errno values fit
+// in a byte, so converting them to an interface does not allocate.
+func errnoErr(errno unix.Errno) error {
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// Statx is equivalent to unix.Statx (same syscall, arguments and errors), but
+// does not heap-allocate a copy of name.
+func Statx(dirfd int, name string, flags int, mask int, stat *unix.Statx_t) error {
+	var buf nameBuf
+	p, err := cName(&buf, name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := unix.Syscall6(unix.SYS_STATX, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags), uintptr(mask), uintptr(unsafe.Pointer(stat)), 0)
+	return errnoErr(errno)
+}
+
+// Openat is equivalent to unix.Openat (same syscall, arguments and errors),
+// but does not heap-allocate a copy of name.
+func Openat(dirfd int, name string, flags int, mode uint32) (int, error) {
+	var buf nameBuf
+	p, err := cName(&buf, name)
+	if err != nil {
+		return -1, err
+	}
+	fd, _, errno := unix.Syscall6(unix.SYS_OPENAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags|unix.O_LARGEFILE), uintptr(mode), 0, 0)
+	return int(fd), errnoErr(errno)
+}
 
 // Utimensat is a convenience wrapper to make the utimensat(2) syscall. It
 // additionally handles empty name.

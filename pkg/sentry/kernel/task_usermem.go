@@ -54,7 +54,7 @@ func (t *Task) CopyOutBytes(addr hostarch.Addr, src []byte) (int, error) {
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) CopyInString(addr hostarch.Addr, maxlen int) (string, error) {
-	return usermem.CopyStringIn(t, t.MemoryManager(), addr, maxlen, usermem.IOOpts{})
+	return usermem.CopyStringInScratch(t, t.MemoryManager(), addr, maxlen, usermem.IOOpts{}, t.copyStringScratch[:])
 }
 
 // CopyInVector copies a NULL-terminated vector of strings from the task's

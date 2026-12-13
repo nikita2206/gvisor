@@ -26,7 +26,8 @@ import (
 
 // StatAt is a convenience wrapper around fstatat(2).
 func StatAt(dirFd int, name string) (unix.Stat_t, error) {
-	nameBytes, err := unix.BytePtrFromString(name)
+	var buf nameBuf
+	nameBytes, err := cName(&buf, name)
 	if err != nil {
 		return unix.Stat_t{}, err
 	}
