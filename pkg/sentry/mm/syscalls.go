@@ -57,8 +57,26 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
+	mm.deferFaultUnmaps = true
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
 	mm.mappingMu.RUnlock()
+	mm.deferFaultUnmaps = false
+	if pfdrs := mm.faultPFDRs; pfdrs != nil {
+		// getPMAsLocked replaced pmas (e.g. to break copy-on-write) and
+		// deferred unmapping them. Map the faulted page in the same platform
+		// call, while still holding activeMu for writing so that the replaced
+		// pages can't be observed after the new pmas are written through
+		// internal mappings, and only then drop the references on the
+		// replaced pages.
+		mm.faultPFDRs = nil
+		if err == nil {
+			err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+		}
+		mm.flushASUnmapsLocked()
+		pfdrs.Cleanup()
+		mm.activeMu.Unlock()
+		return err
+	}
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err

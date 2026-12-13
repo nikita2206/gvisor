@@ -21,7 +21,14 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+)
+
+// Each message must fit in its page of the shared region.
+var (
+	_ [syscallStubMessageOffset - unsafe.Sizeof(syscallSentryMessage{})]struct{}
+	_ [hostarch.PageSize - unsafe.Sizeof(syscallStubMessage{})]struct{}
 )
 
 func (t *syscallThread) initRequestReplyAddresses(sentryStackAddr uintptr) {

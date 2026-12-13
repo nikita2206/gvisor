@@ -417,6 +417,27 @@ type AddressSpace interface {
 	AddressSpaceIO
 }
 
+// UnmapDeferrer is an optional interface implemented by AddressSpaces for which
+// each MapFile or Unmap call has a high fixed cost that can be shared by
+// several unmappings.
+type UnmapDeferrer interface {
+	// DeferUnmap is equivalent to AddressSpace.Unmap, except that the
+	// unmapping may be delayed until, and performed together with, the next
+	// call to MapFile, Unmap or FlushUnmaps on the AddressSpace. Unmappings
+	// are performed in the order in which they were requested, and before the
+	// operation of the call that performs them.
+	//
+	// Preconditions:
+	//	* Same as AddressSpace.Unmap.
+	//	* Until the unmapping is performed, the caller must continue to hold
+	//		the references on the pages mapped in the range that are required
+	//		by AddressSpace.MapFile.
+	DeferUnmap(addr hostarch.Addr, length uint64)
+
+	// FlushUnmaps performs all unmappings delayed by DeferUnmap.
+	FlushUnmaps()
+}
+
 // AddressSpaceOptions contains options for Platform.NewAddressSpace.
 type AddressSpaceOptions struct {
 	// DisableSyscallPatching is used by systrap to indicate that the platform must not patch

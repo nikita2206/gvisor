@@ -202,29 +202,49 @@ const maxErrno = 4095
 
 var stubSyscallErrorLogger = log.BasicRateLimitedLogger(time.Minute)
 
+// syscall executes a single system call in the stub process.
 func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
-	if t.subproc.dead.Load() {
-		return 0, errDeadSubprocess
-	}
-	sentryMsg := t.sentryMessage
-	stubMsg := t.stubMessage
-	sentryMsg.sysno = uint64(sysno)
-	for i := 0; i < len(sentryMsg.args); i++ {
+	req := &t.sentryMessage.reqs[0]
+	req.sysno = uint64(sysno)
+	for i := range req.args {
 		if i < len(args) {
-			sentryMsg.args[i] = uint64(args[i].Value)
+			req.args[i] = uint64(args[i].Value)
 		} else {
-			sentryMsg.args[i] = 0
+			req.args[i] = 0
 		}
 	}
+	if err := t.execute(1); err != nil {
+		return 0, err
+	}
+	return t.result(0)
+}
+
+// setRequest sets request slot i of the sentry message.
+//
+// Preconditions: 0 <= i < stubSyscallBatchMax.
+func (t *syscallThread) setRequest(i int, req *syscallRequest) {
+	t.sentryMessage.reqs[i] = *req
+}
+
+// execute executes the first n requests of the sentry message, in order, in a
+// single round trip to the stub process.
+//
+// Preconditions: 0 < n <= stubSyscallBatchMax.
+func (t *syscallThread) execute(n int) error {
+	if t.subproc.dead.Load() {
+		return errDeadSubprocess
+	}
+	sentryMsg := t.sentryMessage
+	sentryMsg.count = uint32(n)
 
 	if t.seccompNotify != nil {
 		if err := t.notifySeccompThread(); err != nil {
 			t.thread.Warningf("%s", err)
-			return 0, errDeadSubprocess
+			return errDeadSubprocess
 		}
 		if err := t.waitForSeccompNotify(); err != nil {
 			t.thread.Warningf("failed waiting for seccomp notify: %s", err)
-			return 0, errDeadSubprocess
+			return errDeadSubprocess
 		}
 	} else {
 		// Notify the syscall thread about a new syscall request.
@@ -237,15 +257,23 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 		// returns only only when the other side will call FUTEX_WAKE.
 		futexWaitWake(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state))
 	}
+	return nil
+}
 
-	errno := -uintptr(stubMsg.ret)
+// result returns the result of request i of the last call to execute.
+//
+// The result is read from memory that the stub process can modify, see
+// syscallThread.
+func (t *syscallThread) result(i int) (uintptr, error) {
+	ret := t.stubMessage.ret[i]
+	errno := -uintptr(ret)
 	if errno > 0 && errno < maxErrno {
 		err := unix.Errno(errno)
-		stubSyscallErrorLogger.Infof("stub syscall (%x, %#v) failed with %v", sysno, args, err)
+		req := &t.sentryMessage.reqs[i]
+		stubSyscallErrorLogger.Infof("stub syscall (%x, %#v) failed with %v", req.sysno, req.args, err)
 		return 0, err
 	}
-
-	return uintptr(stubMsg.ret), nil
+	return uintptr(ret), nil
 }
 
 // kill marks subproc dead, wakes sleeping contexts, and kills the syscall

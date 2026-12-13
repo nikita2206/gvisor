@@ -252,6 +252,14 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	}()
 	var unmapAR hostarch.AddrRange
 	defer func() {
+		if mm.deferFaultUnmaps && pfdrs != nil {
+			// HandleUserFault performs the unmapping together with mapping
+			// the faulting address, and releases pfdrs afterwards.
+			mm.deferUnmapASLocked(unmapAR)
+			mm.faultPFDRs = mm.faultPFDRs.appendAll(pfdrs)
+			pfdrs = nil
+			return
+		}
 		mm.unmapASLocked(unmapAR)
 	}()
 
@@ -1138,6 +1146,22 @@ func appendPendingFileDecRef(pfdrs *pendingFileDecRefs, file memmap.File, fr mem
 		pfdrs = pendingFileDecRefsPool.Get().(*pendingFileDecRefs)
 	}
 	pfdrs.slice = append(pfdrs.slice, pendingFileDecRef{file, fr})
+	return pfdrs
+}
+
+// appendAll moves the references accumulated by other to pfdrs, releases
+// ownership of other, and returns the updated pfdrs. Either may be nil.
+func (pfdrs *pendingFileDecRefs) appendAll(other *pendingFileDecRefs) *pendingFileDecRefs {
+	if pfdrs == nil {
+		return other
+	}
+	if other == nil {
+		return pfdrs
+	}
+	pfdrs.slice = append(pfdrs.slice, other.slice...)
+	clear(other.slice)
+	other.slice = other.slice[:0]
+	pendingFileDecRefsPool.Put(other)
 	return pfdrs
 }
 

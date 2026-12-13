@@ -35,14 +35,21 @@
 
 // syscallSentryMessage offsets.
 #define SENTRY_MESSAGE_STATE 0  // +checkoffset . syscallSentryMessage.state
-#define SENTRY_MESSAGE_SYSNO 8  // +checkoffset . syscallSentryMessage.sysno
-#define SENTRY_MESSAGE_ARGS  16 // +checkoffset . syscallSentryMessage.args
-#define SENTRY_MESSAGE_ARG0  (SENTRY_MESSAGE_ARGS + 0*8)
-#define SENTRY_MESSAGE_ARG1  (SENTRY_MESSAGE_ARGS + 1*8)
-#define SENTRY_MESSAGE_ARG2  (SENTRY_MESSAGE_ARGS + 2*8)
-#define SENTRY_MESSAGE_ARG3  (SENTRY_MESSAGE_ARGS + 3*8)
-#define SENTRY_MESSAGE_ARG4  (SENTRY_MESSAGE_ARGS + 4*8)
-#define SENTRY_MESSAGE_ARG5  (SENTRY_MESSAGE_ARGS + 5*8)
+#define SENTRY_MESSAGE_COUNT 4  // +checkoffset . syscallSentryMessage.count
+#define SENTRY_MESSAGE_REQS  8  // +checkoffset . syscallSentryMessage.reqs
+
+// syscallRequest offsets.
+#define REQ_SYSNO 0  // +checkoffset . syscallRequest.sysno
+#define REQ_ARGS  8  // +checkoffset . syscallRequest.args
+#define REQ_ARG0  (REQ_ARGS + 0*8)
+#define REQ_ARG1  (REQ_ARGS + 1*8)
+#define REQ_ARG2  (REQ_ARGS + 2*8)
+#define REQ_ARG3  (REQ_ARGS + 3*8)
+#define REQ_ARG4  (REQ_ARGS + 4*8)
+#define REQ_ARG5  (REQ_ARGS + 5*8)
+#define REQ_SIZE  (REQ_ARGS + 6*8)
+
+#define SYSCALL_BATCH_CAP 64 // +checkconst . syscallBatchCap
 
 // syscallStubMessage offsets.
 #define STUB_MESSAGE_OFFSET 4096 // +checkconst . syscallStubMessageOffset
@@ -164,18 +171,36 @@ wait_for_syscall:
 	JMP wait_for_syscall
 
 execute_syscall:
-	// ret = syscall(sysno, args...)
-	MOVQ SENTRY_MESSAGE_SYSNO(R12), AX
-	MOVQ SENTRY_MESSAGE_ARG0(R12), DI
-	MOVQ SENTRY_MESSAGE_ARG1(R12), SI
-	MOVQ SENTRY_MESSAGE_ARG2(R12), DX
-	MOVQ SENTRY_MESSAGE_ARG3(R12), R10
-	MOVQ SENTRY_MESSAGE_ARG4(R12), R8
-	MOVQ SENTRY_MESSAGE_ARG5(R12), R9
+	// Execute sentryMessage->reqs[0:count] in order and store the result of
+	// each request in stubMessage->ret. count is read from the read-only
+	// sentry page and clamped to SYSCALL_BATCH_CAP. BX counts the remaining
+	// requests, R14 points to the current request and R15 to its result slot;
+	// system calls preserve all three.
+	MOVL SENTRY_MESSAGE_COUNT(R12), BX
+	CMPQ BX, $SYSCALL_BATCH_CAP
+	JLS execute_count_ok
+	MOVQ $SYSCALL_BATCH_CAP, BX
+execute_count_ok:
+	TESTQ BX, BX
+	JEQ execute_done
+	LEAQ SENTRY_MESSAGE_REQS(R12), R14
+	LEAQ (STUB_MESSAGE_OFFSET + STUB_MESSAGE_RET)(R12), R15
+execute_next:
+	// stubMessage->ret[i] = syscall(reqs[i].sysno, reqs[i].args...)
+	MOVQ REQ_SYSNO(R14), AX
+	MOVQ REQ_ARG0(R14), DI
+	MOVQ REQ_ARG1(R14), SI
+	MOVQ REQ_ARG2(R14), DX
+	MOVQ REQ_ARG3(R14), R10
+	MOVQ REQ_ARG4(R14), R8
+	MOVQ REQ_ARG5(R14), R9
 	SYSCALL
-
-	// stubMessage->ret = ret
-	MOVQ AX, (STUB_MESSAGE_OFFSET + STUB_MESSAGE_RET)(R12)
+	MOVQ AX, 0(R15)
+	ADDQ $REQ_SIZE, R14
+	ADDQ $8, R15
+	DECQ BX
+	JNE execute_next
+execute_done:
 
 	// for {
 	//   if futex(sentryMessage->state, FUTEX_WAKE, 1) == 1 {
@@ -205,30 +230,36 @@ seccomp_loop:
 	MOVQ $SYS_EXIT_GROUP, AX
 	SYSCALL
 
-	// ret = syscall(sysno, args...)
-	MOVQ SENTRY_MESSAGE_SYSNO(R12), AX
-	MOVQ SENTRY_MESSAGE_ARG0(R12), DI
-	MOVQ SENTRY_MESSAGE_ARG1(R12), SI
-	MOVQ SENTRY_MESSAGE_ARG2(R12), DX
-	MOVQ SENTRY_MESSAGE_ARG3(R12), R10
-	MOVQ SENTRY_MESSAGE_ARG4(R12), R8
-	MOVQ SENTRY_MESSAGE_ARG5(R12), R9
+	// Execute sentryMessage->reqs[0:count] in order and store the result of
+	// each request in stubMessage->ret. count is read from the read-only
+	// sentry page and clamped to SYSCALL_BATCH_CAP. BX counts the remaining
+	// requests, R14 points to the current request and R15 to its result slot;
+	// system calls preserve all three.
+	MOVL SENTRY_MESSAGE_COUNT(R12), BX
+	CMPQ BX, $SYSCALL_BATCH_CAP
+	JLS seccomp_count_ok
+	MOVQ $SYSCALL_BATCH_CAP, BX
+seccomp_count_ok:
+	TESTQ BX, BX
+	JEQ seccomp_done
+	LEAQ SENTRY_MESSAGE_REQS(R12), R14
+	LEAQ (STUB_MESSAGE_OFFSET + STUB_MESSAGE_RET)(R12), R15
+seccomp_next:
+	// stubMessage->ret[i] = syscall(reqs[i].sysno, reqs[i].args...)
+	MOVQ REQ_SYSNO(R14), AX
+	MOVQ REQ_ARG0(R14), DI
+	MOVQ REQ_ARG1(R14), SI
+	MOVQ REQ_ARG2(R14), DX
+	MOVQ REQ_ARG3(R14), R10
+	MOVQ REQ_ARG4(R14), R8
+	MOVQ REQ_ARG5(R14), R9
 	SYSCALL
-
-	// stubMessage->ret = ret
-	MOVQ AX, (STUB_MESSAGE_OFFSET + STUB_MESSAGE_RET)(R12)
-
-	// for {
-	//   if futex(sentryMessage->state, FUTEX_WAKE, 1) == 1 {
-	//     break;
-	//   }
-	// }
-	MOVQ R12, DI
-	MOVQ $FUTEX_WAKE, SI
-	MOVQ $1, DX
-	MOVQ $0, R10
-	MOVQ $0, R8
-	MOVQ $0, R9
+	MOVQ AX, 0(R15)
+	ADDQ $REQ_SIZE, R14
+	ADDQ $8, R15
+	DECQ BX
+	JNE seccomp_next
+seccomp_done:
 	JMP seccomp_loop
 
 // func addrOfInitStubProcess() uintptr
