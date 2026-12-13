@@ -44,9 +44,13 @@ import (
 //     changes are visible to the next walk immediately.
 //   - Directory listings and file data are never cached, exactly as without a
 //     TTL.
+//   - DropCaches (/proc/sys/vm/drop_caches) makes everything cached so far
+//     stale at once (filesystem.cachesDroppedAt), as if the TTL had expired.
+//     It lets a long TTL be combined with explicit invalidation after known
+//     external changes.
 //
 // Thus any external change to a path becomes visible to the sandbox within
-// TTL. A TTL of 0 disables all of the above.
+// TTL, or after the next DropCaches. A TTL of 0 disables all of the above.
 
 // monotonicBase anchors monotonicNow.
 var monotonicBase = time.Now()
@@ -67,22 +71,24 @@ func (fs *filesystem) revalidationNow() int64 {
 }
 
 // attrsFresh returns true if i's cached metadata was refreshed from the remote
-// filesystem less than revalidateTTL before now.
+// filesystem less than revalidateTTL before now, and after the last
+// DropCaches.
 func (i *inode) attrsFresh(now int64) bool {
 	ttl := i.fs.opts.revalidateTTL
 	t := i.attrTime.Load()
-	return ttl != 0 && t != 0 && now-t < ttl
+	return ttl != 0 && t != 0 && now-t < ttl && t > i.fs.cachesDroppedAt.Load()
 }
 
 // validationFresh returns true if both d's name binding and its cached
 // metadata were confirmed with the remote filesystem less than revalidateTTL
-// before now, so d does not need to be revalidated.
+// before now and after the last DropCaches, so d does not need to be
+// revalidated.
 func (d *dentry) validationFresh(now int64) bool {
 	if !d.inode.attrsFresh(now) {
 		return false
 	}
 	t := d.validatedAt.Load()
-	return t != 0 && now-t < d.inode.fs.opts.revalidateTTL
+	return t != 0 && now-t < d.inode.fs.opts.revalidateTTL && t > d.inode.fs.cachesDroppedAt.Load()
 }
 
 // markValidated records that d's name binding and metadata were confirmed with
@@ -105,15 +111,31 @@ func (i *inode) attrsChanged() {
 }
 
 // expireNegativeChildrenLocked drops all negative children of d if the oldest
-// of them is revalidateTTL old.
+// of them is revalidateTTL old, or was cached before the last DropCaches.
 //
 // +checklocks:d.childrenMu
 func (d *dentry) expireNegativeChildrenLocked() {
 	if d.negativeChildren == 0 {
 		return
 	}
-	if ttl := d.inode.fs.opts.revalidateTTL; ttl != 0 && monotonicNow()-d.negativeEpoch >= ttl {
+	fs := d.inode.fs
+	if ttl := fs.opts.revalidateTTL; ttl != 0 && (monotonicNow()-d.negativeEpoch >= ttl || d.negativeEpoch <= fs.cachesDroppedAt.Load()) {
 		d.dropNegativeChildrenLocked()
+	}
+}
+
+// DropCaches implements vfs.CacheDropper.DropCaches. With a revalidation TTL,
+// it makes every cached dentry, cached metadata and negative lookup stale, so
+// that path walks confirm them with the remote filesystem again before relying
+// on them. Otherwise it has no effect: InteropModeShared without a TTL
+// revalidates on every walk anyway, and the other interop modes assume that
+// nothing else modifies the remote filesystem.
+//
+// A lookup that races with DropCaches may still cache its result as fresh;
+// such a result expires within the TTL like any other.
+func (fs *filesystem) DropCaches() {
+	if fs.opts.revalidateTTL != 0 {
+		fs.cachesDroppedAt.Store(monotonicNow())
 	}
 }
 

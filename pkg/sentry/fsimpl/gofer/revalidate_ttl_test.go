@@ -174,3 +174,33 @@ func TestRevalidateTTLFreshness(t *testing.T) {
 		t.Errorf("never-validated dentry considered fresh")
 	}
 }
+
+func TestRevalidateTTLDropCaches(t *testing.T) {
+	d := newTTLTestDir(t, time.Hour)
+	fs := d.inode.fs
+	cacheNegative(d, "gone")
+	if !d.validationFresh(monotonicNow()) {
+		t.Fatalf("newly created dentry not fresh")
+	}
+
+	fs.DropCaches()
+	now := monotonicNow()
+	if d.validationFresh(now) || d.inode.attrsFresh(now) {
+		t.Errorf("dentry fresh after DropCaches, although the TTL has not expired")
+	}
+	// The lookup must go to the remote filesystem instead of returning the
+	// cached ENOENT.
+	if child, _, err := lookupCached(d, "gone"); child != nil || err != nil {
+		t.Errorf("negative dentry cached before DropCaches still trusted: child=%v err=%v", child, err)
+	}
+
+	// State confirmed after DropCaches is trusted for the TTL again.
+	d.markValidated(monotonicNow())
+	if !d.validationFresh(monotonicNow()) {
+		t.Errorf("dentry validated after DropCaches not fresh")
+	}
+	cacheNegative(d, "new")
+	if _, cached, err := lookupCached(d, "new"); !cached || !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("negative dentry cached after DropCaches: cached=%v err=%v, want cached ENOENT", cached, err)
+	}
+}

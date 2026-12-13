@@ -1160,6 +1160,26 @@ func (vfs *VirtualFilesystem) SyncAllFilesystems(ctx context.Context) error {
 	return retErr
 }
 
+// CacheDropper is implemented by FilesystemImpls that cache state of a remote
+// filesystem which can be modified outside the sandbox.
+type CacheDropper interface {
+	// DropCaches makes the filesystem confirm the state it cached so far with
+	// the remote filesystem before relying on it again.
+	DropCaches()
+}
+
+// DropCaches calls DropCaches on every Filesystem that implements
+// CacheDropper. It implements the dentry and inode part (value 2) of Linux's
+// /proc/sys/vm/drop_caches.
+func (vfs *VirtualFilesystem) DropCaches(ctx context.Context) {
+	for _, fs := range vfs.GetFilesystems() {
+		if cd, ok := fs.impl.(CacheDropper); ok {
+			cd.DropCaches()
+		}
+		fs.DecRef(ctx)
+	}
+}
+
 // GetFilesystems returns a slice containing all Filesystems. It takes a
 // reference on each Filesystem.
 func (vfs *VirtualFilesystem) GetFilesystems() []*Filesystem {

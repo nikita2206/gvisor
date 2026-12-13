@@ -284,6 +284,11 @@ type filesystem struct {
 	// using atomic memory operations.
 	lastIno atomicbitops.Uint64
 
+	// cachesDroppedAt is the monotonicNow() time of the last DropCaches, or 0
+	// if none. Cached state confirmed with the remote filesystem at or before
+	// this time is stale. Only used if opts.revalidateTTL != 0.
+	cachesDroppedAt atomicbitops.Int64 `state:"nosave"`
+
 	// savedDentryRW records open read/write handles during save/restore.
 	savedDentryRW map[*dentry]savedDentryRW
 
