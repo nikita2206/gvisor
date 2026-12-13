@@ -198,67 +198,19 @@ func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, e
 		func() *inode {
 			temp.i = directfsInode{
 				inode: inode{
-					fs:        fs,
-					inoKey:    inoKey,
-					ino:       fs.inoFromKey(inoKey),
-					devMinor:  devMinor,
-					rdevMajor: stat.Rdev_major,
-					rdevMinor: stat.Rdev_minor,
-					mode:      atomicbitops.FromUint32(uint32(stat.Mode)),
-					uid:       atomicbitops.FromUint32(uint32(fs.opts.dfltuid)),
-					gid:       atomicbitops.FromUint32(uint32(fs.opts.dfltgid)),
-					blockSize: atomicbitops.FromUint32(uint32(hostarch.PageSize)),
-					readFD:    atomicbitops.FromInt32(-1),
-					writeFD:   atomicbitops.FromInt32(-1),
-					mmapFD:    atomicbitops.FromInt32(-1),
-					endpoint:  endpoint,
+					fs:       fs,
+					inoKey:   inoKey,
+					devMinor: devMinor,
+					readFD:   atomicbitops.FromInt32(-1),
+					writeFD:  atomicbitops.FromInt32(-1),
+					mmapFD:   atomicbitops.FromInt32(-1),
+					endpoint: endpoint,
 				},
 				controlFD: controlFD,
 			}
+			temp.i.inode.initMetadataFromHostStatx(&stat, isDir)
 			temp.i.inode.init(&temp.i)
-			inode := &temp.i.inode
-			if stat.Mask&linux.STATX_UID != 0 {
-				inode.uid = atomicbitops.FromUint32(stat.Uid)
-			}
-			if stat.Mask&linux.STATX_GID != 0 {
-				inode.gid = atomicbitops.FromUint32(stat.Gid)
-			}
-			if stat.Mask&linux.STATX_SIZE != 0 {
-				inode.size = atomicbitops.FromUint64(stat.Size)
-			}
-			if stat.Blksize != 0 {
-				inode.blockSize = atomicbitops.FromUint32(stat.Blksize)
-			}
-			if stat.Mask&linux.STATX_ATIME != 0 {
-				inode.atime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Atime))
-			} else {
-				inode.atime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
-			}
-			if stat.Mask&linux.STATX_MTIME != 0 {
-				inode.mtime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Mtime))
-			} else {
-				inode.mtime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
-			}
-			if stat.Mask&linux.STATX_CTIME != 0 {
-				inode.ctime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Ctime))
-			} else {
-				// Approximate ctime with mtime if ctime isn't available.
-				inode.ctime = atomicbitops.FromInt64(inode.mtime.Load())
-			}
-			if stat.Mask&linux.STATX_BTIME != 0 {
-				inode.btime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Btime))
-				inode.btimeValid = atomicbitops.FromBool(true)
-			}
-			if stat.Mask&linux.STATX_NLINK != 0 {
-				inode.nlink = atomicbitops.FromUint32(stat.Nlink)
-			} else {
-				if isDir {
-					inode.nlink = atomicbitops.FromUint32(2)
-				} else {
-					inode.nlink = atomicbitops.FromUint32(1)
-				}
-			}
-			return inode
+			return &temp.i.inode
 		})
 	if cacheHit && !temp.d.inode.cachedMetadataAuthoritative() {
 		i := temp.d.inode.impl.(*directfsInode)
@@ -277,6 +229,58 @@ func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, e
 	fs.syncableDentries.PushBack(&temp.d.syncableListEntry)
 	fs.syncMu.Unlock()
 	return &temp.d, true, nil
+}
+
+// initMetadataFromHostStatx initializes the metadata of a new inode, whose fs,
+// inoKey and devMinor fields are already set, from the host statx result stat.
+func (i *inode) initMetadataFromHostStatx(stat *unix.Statx_t, isDir bool) {
+	fs := i.fs
+	i.ino = fs.inoFromKey(i.inoKey)
+	i.rdevMajor = stat.Rdev_major
+	i.rdevMinor = stat.Rdev_minor
+	i.mode = atomicbitops.FromUint32(uint32(stat.Mode))
+	i.uid = atomicbitops.FromUint32(uint32(fs.opts.dfltuid))
+	i.gid = atomicbitops.FromUint32(uint32(fs.opts.dfltgid))
+	i.blockSize = atomicbitops.FromUint32(uint32(hostarch.PageSize))
+	if stat.Mask&linux.STATX_UID != 0 {
+		i.uid = atomicbitops.FromUint32(stat.Uid)
+	}
+	if stat.Mask&linux.STATX_GID != 0 {
+		i.gid = atomicbitops.FromUint32(stat.Gid)
+	}
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		i.size = atomicbitops.FromUint64(stat.Size)
+	}
+	if stat.Blksize != 0 {
+		i.blockSize = atomicbitops.FromUint32(stat.Blksize)
+	}
+	if stat.Mask&linux.STATX_ATIME != 0 {
+		i.atime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Atime))
+	} else {
+		i.atime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
+	}
+	if stat.Mask&linux.STATX_MTIME != 0 {
+		i.mtime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Mtime))
+	} else {
+		i.mtime = atomicbitops.FromInt64(fs.clock.Now().Nanoseconds())
+	}
+	if stat.Mask&linux.STATX_CTIME != 0 {
+		i.ctime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Ctime))
+	} else {
+		// Approximate ctime with mtime if ctime isn't available.
+		i.ctime = atomicbitops.FromInt64(i.mtime.Load())
+	}
+	if stat.Mask&linux.STATX_BTIME != 0 {
+		i.btime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Btime))
+		i.btimeValid = atomicbitops.FromBool(true)
+	}
+	if stat.Mask&linux.STATX_NLINK != 0 {
+		i.nlink = atomicbitops.FromUint32(stat.Nlink)
+	} else if isDir {
+		i.nlink = atomicbitops.FromUint32(2)
+	} else {
+		i.nlink = atomicbitops.FromUint32(1)
+	}
 }
 
 func (i *directfsInode) openHandle(flags uint32) (handle, error) {
@@ -564,6 +568,55 @@ func (i *directfsInode) getHostChild(name string) (*dentry, error) {
 		return nil, err
 	}
 	return i.fs.newDirectfsDentry(childFD)
+}
+
+// statHostChild stats the child of this directory with the given name on the
+// host, without opening it, and stores into stat what dentry.statTo would
+// report for a dentry newly created for it by getHostChild. It returns ok ==
+// false if the caller must look up the child with getHostChild instead:
+//   - The child is a symlink that must be followed.
+//   - An inode for the child is already cached (for a hard link), whose
+//     metadata may differ from the host's.
+//   - The host returned an error other than ENOENT, which getHostChild may
+//     report differently.
+//
+// Like getHostChild, it only resolves name relative to i.controlFD and never
+// follows a host symlink.
+func (i *directfsInode) statHostChild(name string, followSymlink bool, stat *linux.Statx) (ok bool, err error) {
+	var hostStat unix.Statx_t
+	if err := unix.Statx(i.controlFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &hostStat); err != nil {
+		if err == unix.ENOENT {
+			return true, err
+		}
+		return false, nil
+	}
+	mode := uint32(hostStat.Mode)
+	if checkSupportedFileType(mode) != nil {
+		return false, nil
+	}
+	fileType := mode & linux.FileTypeMask
+	if fileType == linux.ModeSymlink && followSymlink {
+		return false, nil
+	}
+	isDir := fileType == linux.ModeDirectory
+	key := inoKeyFromUnixStatx(&hostStat)
+	if !isDir {
+		// Directory inodes are never shared; see newDirectfsDentryImpl.
+		i.fs.inodeMu.Lock()
+		_, cached := i.fs.inodeByKey[key]
+		i.fs.inodeMu.Unlock()
+		if cached {
+			return false, nil
+		}
+	}
+	devMinor, err := i.fs.devMinorFromKey(key)
+	if err != nil {
+		return false, nil
+	}
+	tmp := inode{fs: i.fs, inoKey: key, devMinor: devMinor}
+	tmp.initMetadataFromHostStatx(&hostStat, isDir)
+	tmp.statTo(stat)
+	return true, nil
 }
 
 var xattrBufPool = sync.Pool{

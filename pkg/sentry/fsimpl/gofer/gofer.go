@@ -1512,9 +1512,13 @@ func (i *inode) landlockFileType() linux.FileMode {
 }
 
 func (d *dentry) statTo(stat *linux.Statx) {
+	d.inode.statTo(stat)
+}
+
+func (i *inode) statTo(stat *linux.Statx) {
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS
-	stat.Blksize = d.inode.blockSize.Load()
-	stat.Nlink = d.inode.nlink.Load()
+	stat.Blksize = i.blockSize.Load()
+	stat.Nlink = i.nlink.Load()
 	if stat.Nlink == 0 {
 		// The remote filesystem doesn't support link count; just make
 		// something up. This is consistent with Linux, where
@@ -1523,25 +1527,25 @@ func (d *dentry) statTo(stat *linux.Statx) {
 		// it's not provided by the remote filesystem.
 		stat.Nlink = 1
 	}
-	stat.UID = d.inode.uid.Load()
-	stat.GID = d.inode.gid.Load()
-	stat.Mode = uint16(d.inode.mode.Load())
-	stat.Ino = uint64(d.inode.ino)
-	stat.Size = d.inode.size.Load()
+	stat.UID = i.uid.Load()
+	stat.GID = i.gid.Load()
+	stat.Mode = uint16(i.mode.Load())
+	stat.Ino = uint64(i.ino)
+	stat.Size = i.size.Load()
 	// This is consistent with regularFileFD.Seek(), which treats regular files
 	// as having no holes.
 	stat.Blocks = (stat.Size + 511) / 512
-	stat.Atime = linux.NsecToStatxTimestamp(d.inode.atime.Load())
-	if d.inode.btimeValid.Load() {
+	stat.Atime = linux.NsecToStatxTimestamp(i.atime.Load())
+	if i.btimeValid.Load() {
 		stat.Mask |= linux.STATX_BTIME
-		stat.Btime = linux.NsecToStatxTimestamp(d.inode.btime.Load())
+		stat.Btime = linux.NsecToStatxTimestamp(i.btime.Load())
 	}
-	stat.Ctime = linux.NsecToStatxTimestamp(d.inode.ctime.Load())
-	stat.Mtime = linux.NsecToStatxTimestamp(d.inode.mtime.Load())
+	stat.Ctime = linux.NsecToStatxTimestamp(i.ctime.Load())
+	stat.Mtime = linux.NsecToStatxTimestamp(i.mtime.Load())
 	stat.DevMajor = linux.UNNAMED_MAJOR
-	stat.DevMinor = d.inode.devMinor
-	stat.RdevMajor = d.inode.rdevMajor
-	stat.RdevMinor = d.inode.rdevMinor
+	stat.DevMinor = i.devMinor
+	stat.RdevMajor = i.rdevMajor
+	stat.RdevMinor = i.rdevMinor
 }
 
 // Precondition: fs.renameMu is locked.
