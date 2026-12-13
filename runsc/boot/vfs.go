@@ -832,8 +832,9 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 
 	// Configure overlay with both layers.
 	overlayOpts.GetFilesystemOptions.InternalData = overlay.FilesystemOptions{
-		UpperRoot:  upperRootVD,
-		LowerRoots: []vfs.VirtualDentry{lowerRootVD},
+		UpperRoot:         upperRootVD,
+		LowerRoots:        []vfs.VirtualDentry{lowerRootVD},
+		MaxCachedDentries: uint64(max(conf.OverlayDCache, 0)),
 	}
 	return &overlayOpts, cu.Release(), nil
 }
