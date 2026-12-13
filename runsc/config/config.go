@@ -329,6 +329,14 @@ type Config struct {
 	// E.g. 0.2 CPU quota will result in 1, and 1.9 in 2.
 	CPUNumFromQuota bool `flag:"cpu-num-from-quota"`
 
+	// SentryGOGC, if not empty, is passed to the sentry as GOGC (an integer
+	// percentage or "off"), overriding the Go runtime's default of 100.
+	SentryGOGC string `flag:"sentry-gogc"`
+
+	// SentryGOMEMLIMIT, if not empty, is passed to the sentry as GOMEMLIMIT
+	// (e.g. "512MiB"), the Go runtime's soft memory limit.
+	SentryGOMEMLIMIT string `flag:"sentry-gomemlimit"`
+
 	// Allows overriding of flags in OCI annotations.
 	AllowFlagOverride bool `flag:"allow-flag-override"`
 

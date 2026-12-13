@@ -984,11 +984,13 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 			env = append(env, "TMPDIR="+tmpDir)
 		}
 	}
-	// EXPERIMENT: let the sentry's Go GC be tuned from runsc's environment.
-	for _, k := range []string{"GOGC", "GOMEMLIMIT"} {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
+	// Go GC tuning for the sentry, if requested. Appended last so that it
+	// overrides any GOGC/GOMEMLIMIT kept from os.Environ() above.
+	if conf.SentryGOGC != "" {
+		env = append(env, "GOGC="+conf.SentryGOGC)
+	}
+	if conf.SentryGOMEMLIMIT != "" {
+		env = append(env, "GOMEMLIMIT="+conf.SentryGOMEMLIMIT)
 	}
 	env = gvisorbinaries.WithEnforceRelease(env)
 	if opts.sentryUsesCgo {
