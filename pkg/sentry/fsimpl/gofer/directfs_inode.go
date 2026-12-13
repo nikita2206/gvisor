@@ -618,7 +618,7 @@ func (i *directfsInode) getHostChild(name string) (*dentry, error) {
 // follows a host symlink.
 func (i *directfsInode) statHostChild(name string, followSymlink bool, stat *linux.Statx) (ok bool, err error) {
 	var hostStat unix.Statx_t
-	if err := unix.Statx(i.controlFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &hostStat); err != nil {
+	if err := fsutil.Statx(i.controlFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &hostStat); err != nil {
 		if err == unix.ENOENT {
 			return true, err
 		}
